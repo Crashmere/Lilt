@@ -681,7 +681,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
     if (document.lines.some(line => line.words?.some((word, i, ws) => word.start < 0 || i > 0 && word.start < ws[i - 1].start))) { setError('逐字时间必须按演唱顺序排列'); return; }
     if (new TextEncoder().encode(text).length > 1024 ** 2) { setError('歌词不能超过 1 MiB'); return; }
     if (!text.trim() && base.lyricsText.trim() && !window.confirm('清空并写回当前歌曲的歌词？')) return;
-    operation.current = true; setBusy(true); setError('');
+    operation.current = true; setBusy(true); setError(''); setNotice('');
     try {
       const result = await json<{ track: Track }>(`/tracks/${encodeURIComponent(track.id)}`, 'PATCH', { lyricsText: text, expectedLyricsVersion: base.lyricsVersion, expectedAudioVersion: base.audioVersion });
       const nextBase = { lyricsText: text, lyricsVersion: result.track.lyricsVersion || '', audioVersion: result.track.audioVersion || '' };
@@ -689,7 +689,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
       onSaved(result.track); setNotice('已写回歌曲文件'); setServerCopy(undefined);
       if (modelInput && modelInput.audioVersion === base.audioVersion) { const input = { ...modelInput, audioVersion: nextBase.audioVersion }; setModelInput(input); latestDraft.current.modelInput = input; }
       await saveLyricDraft(draftKey.current, latestDraft.current).then(() => setDraftStatus('saved')).catch(() => setDraftStatus('error'));
-    } catch (failure) { setError(messageOf(failure)); if (failure instanceof ApiError && failure.status === 409) await checkServer(); }
+    } catch (failure) { setError(`写回未确认：${messageOf(failure)}`); if (failure instanceof ApiError && failure.status === 409) await checkServer(); }
     finally { operation.current = false; setBusy(false); }
   }
   async function close() {
@@ -1422,7 +1422,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
       <footer className="modal-footer studio-footer">
         <div className="studio-status" role="status">
           <i className={`studio-status-dot ${busy || submitting || !ready ? 'is-busy' : dirty ? 'is-dirty' : 'is-clean'}`} aria-hidden="true" />
-          <span>{busy ? '验证并写回中…' : submitting ? '正在提交校准…' : !ready ? (loadError ? '加载失败' : '读取歌词与草稿…') : dirty ? `未写回 · ${pendingTimes.size ? '时间待确认' : draftStatus === 'error' ? '草稿保存失败，请导出' : draftStatus === 'saving' ? '草稿保存中…' : '草稿已保留'}` : draftStatus === 'error' ? '文件已保存 · 工作位置保存失败' : '已写回'}</span>
+          <span>{busy ? '验证并写回中…' : submitting ? '正在提交校准…' : !ready ? (loadError ? '加载失败' : '读取歌词与草稿…') : dirty ? `未写回 · ${pendingTimes.size ? '时间待确认' : draftStatus === 'error' ? '草稿保存失败，请导出' : draftStatus === 'saving' ? '草稿保存中…' : '草稿已保留'}` : draftStatus === 'error' ? '工作位置保存失败' : '没有待写回的修改'}</span>
         </div>
 
         <div className="studio-shortcuts" aria-hidden="true">
