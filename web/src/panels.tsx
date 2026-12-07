@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Download, FolderUp, GripVertical, ImagePlus, ListMusic, LoaderCircle, MoreHorizontal, Music2, Pause, Pencil, Play, Plus, Repeat, Repeat1, RotateCw, Shuffle, Trash2, UploadCloud, X } from 'lucide-react';
 import { ApiError, json, messageOf, request, trackURL } from './api';
 import { Artwork, Empty, Modal, TrackPlaylists } from './components';
 import { TrackCredits, type CollectionNavigation } from './track-links';
-import type { Player } from './player';
+import { useClockRevision, usePlaybackClock, type Player } from './player';
 import type { PlaylistMemberships } from './playlist-memberships';
 import { PLAYLIST_KINDS, PLAYLIST_LABELS } from './playlist-kinds';
 import type { Artist, MediaKind, Playlist, Rules, Track, Upload } from './types';
@@ -20,27 +20,13 @@ function PlayerGlyph({ name }: { name: 'shuffle' | 'previous' | 'play' | 'pause'
   return <span className={`player-glyph player-glyph-${name}`} aria-hidden="true" />;
 }
 
-export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collectionNavigation }: { player: Player; panel: 'queue' | 'lyrics' | null; onQueue: () => void; onLyrics: () => void; onMore: (track: Track) => void; collectionNavigation: CollectionNavigation }) {
-  const [volumeOpen, setVolumeOpen] = useState(false);
-  const optionsRef = useRef<HTMLDivElement>(null);
-  const unmutedVolume = useRef(player.snapshot.volume || 0.8);
-  const totalDuration = player.track?.duration || 0;
-  const position = player.track ? player.position : 0;
+const EMPTY_WORDS: NonNullable<LyricLine['words']> = [];
+
+function PlayerProgress({ player, totalDuration }: { player: Player; totalDuration: number }) {
+  const clock = usePlaybackClock(player);
+  const position = player.track ? clock.position : 0;
   const progress = totalDuration ? Math.max(0, Math.min(position / totalDuration, 1)) : 0;
-  const buffered = totalDuration ? Math.max(progress, Math.min(player.bufferedEnd / totalDuration, 1)) : 0;
-
-  useEffect(() => {
-    const outside = (event: PointerEvent) => { if (!optionsRef.current?.contains(event.target as Node)) setVolumeOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setVolumeOpen(false); };
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', escape);
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); };
-  }, []);
-
-  function toggleMute() {
-    if (player.snapshot.volume > 0) { unmutedVolume.current = player.snapshot.volume; player.setVolume(0); }
-    else player.setVolume(unmutedVolume.current);
-  }
+  const buffered = totalDuration ? Math.max(progress, Math.min(clock.bufferedEnd / totalDuration, 1)) : 0;
 
   function seekAtPointer(event: React.PointerEvent<HTMLInputElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -57,6 +43,28 @@ export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collection
     seekAtPointer(event);
   }
 
+  return <div className="player-progress" title={`${duration(position)} / ${duration(totalDuration)}`}><div className="player-seek" style={{ '--progress': `${progress * 100}%`, '--buffered': `${buffered * 100}%` } as React.CSSProperties}><input type="range" aria-label="播放进度" aria-valuetext={`${duration(position)} / ${duration(totalDuration)}`} min={0} max={totalDuration || 1} step="0.1" value={progress * totalDuration} disabled={totalDuration <= 0} onChange={event => player.seek(Number(event.target.value))} onPointerDown={startSeek} onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) seekAtPointer(event); }} onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) { seekAtPointer(event); event.currentTarget.releasePointerCapture(event.pointerId); } }} /></div></div>;
+}
+
+export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collectionNavigation }: { player: Player; panel: 'queue' | 'lyrics' | null; onQueue: () => void; onLyrics: () => void; onMore: (track: Track) => void; collectionNavigation: CollectionNavigation }) {
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const unmutedVolume = useRef(player.snapshot.volume || 0.8);
+  const totalDuration = player.track?.duration || 0;
+
+  useEffect(() => {
+    const outside = (event: PointerEvent) => { if (!optionsRef.current?.contains(event.target as Node)) setVolumeOpen(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setVolumeOpen(false); };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); };
+  }, []);
+
+  function toggleMute() {
+    if (player.snapshot.volume > 0) { unmutedVolume.current = player.snapshot.volume; player.setVolume(0); }
+    else player.setVolume(unmutedVolume.current);
+  }
+
   return <footer className={`player-bar ${!player.track ? 'player-empty' : ''}`}>
     <audio ref={player.audioRefs[0]} preload="metadata" />
     <audio ref={player.audioRefs[1]} preload="metadata" />
@@ -69,7 +77,7 @@ export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collection
     </div>
     <div className="player-center">
       <div className="player-track"><button className="player-cover" onClick={onLyrics} aria-label="查看正在播放" disabled={!player.track}><Artwork url={player.track?.coverUrl} /></button><div><button className="now-title" onClick={onLyrics} disabled={!player.track}>{player.track?.title || '尚未播放'}</button><p>{player.track ? <TrackCredits track={player.track} navigation={collectionNavigation} /> : '选择一首音乐'}</p></div></div>
-      <div className="player-progress" title={`${duration(position)} / ${duration(totalDuration)}`}><div className="player-seek" style={{ '--progress': `${progress * 100}%`, '--buffered': `${buffered * 100}%` } as React.CSSProperties}><input type="range" aria-label="播放进度" aria-valuetext={`${duration(position)} / ${duration(totalDuration)}`} min={0} max={totalDuration || 1} step="0.1" value={progress * totalDuration} disabled={totalDuration <= 0} onChange={event => player.seek(Number(event.target.value))} onPointerDown={startSeek} onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) seekAtPointer(event); }} onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) { seekAtPointer(event); event.currentTarget.releasePointerCapture(event.pointerId); } }} /></div></div>
+      <PlayerProgress player={player} totalDuration={totalDuration} />
     </div>
     <div className="player-options" ref={optionsRef}>
       <div className="player-more-actions">
@@ -108,10 +116,10 @@ function CoverPreviewModal({ url, title, filename, onClose }: { url: string; tit
   </Modal>;
 }
 
-function TimedLyrics({ lines, untimed, current, content, onSeek, player }: { lines: LyricLine[]; untimed: string[]; current: number; content: string; onSeek: (seconds: number) => void; player: Player }) {
+function TimedLyrics({ lines, untimed, current, clockRevision, content, onSeek, player }: { lines: LyricLine[]; untimed: string[]; current: number; clockRevision: number; content: string; onSeek: (seconds: number) => void; player: Player }) {
   const [following, setFollowing] = useState(true);
-  const words = lines.flatMap(line => line.words || []);
-  const currentWord = useActiveLyric(words, player.position, player.getPosition, player.playing);
+  const activeWords = useMemo(() => current >= 0 ? (lines[current]?.words || EMPTY_WORDS) : EMPTY_WORDS, [lines, current]);
+  const currentWord = useActiveLyric(activeWords, clockRevision, player.getPosition, player.playing, player.getPlaybackRate);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -174,7 +182,7 @@ function TimedLyrics({ lines, untimed, current, content, onSeek, player }: { lin
     <div className="lyrics-scroll" ref={scrollRef}>
       <div className="lyrics-lines" ref={listRef}>
         {untimed.length > 0 && <div className="lyrics-untimed">{untimed.map((text, index) => <p key={index}>{text}</p>)}</div>}
-        {lines.map((line, index) => <button key={index} className={`lyric-line ${index === current ? 'active' : ''}`} ref={index === Math.max(0, current) ? lineRef : undefined} aria-current={index === current ? 'true' : undefined} onClick={() => { onSeek(Math.max(0, line.time)); setFollowing(true); }}><LyricText line={line} sungThrough={index === current ? words[currentWord]?.time ?? -Infinity : -Infinity} /></button>)}
+        {lines.map((line, index) => <button key={index} className={`lyric-line ${index === current ? 'active' : ''}`} ref={index === Math.max(0, current) ? lineRef : undefined} aria-current={index === current ? 'true' : undefined} onClick={() => { onSeek(Math.max(0, line.time)); setFollowing(true); }}><LyricText line={line} sungThrough={index === current ? activeWords[currentWord]?.time ?? -Infinity : -Infinity} /></button>)}
       </div>
     </div>
     {!following && <button className="button secondary lyrics-follow" onClick={() => setFollowing(true)}>回到当前</button>}
@@ -187,8 +195,9 @@ export function LyricsPanel({ player, onClose, onEdit, onAdjust, onInstrumental 
   const [saveError, setSaveError] = useState<{ trackId: string; message: string }>();
   const [coverPreview, setCoverPreview] = useState<{ url: string; title: string; album: string }>();
   const saving = useRef(false);
-  const lyrics = parseLyrics(text);
-  const current = useActiveLyric(lyrics.lines, player.position, player.getPosition, player.playing);
+  const lyrics = useMemo(() => parseLyrics(text), [text]);
+  const clockRevision = useClockRevision(player);
+  const current = useActiveLyric(lyrics.lines, clockRevision, player.getPosition, player.playing, player.getPlaybackRate);
 
   async function adjust(seconds: number) {
     const track = player.track;
@@ -221,7 +230,7 @@ export function LyricsPanel({ player, onClose, onEdit, onAdjust, onInstrumental 
       </div>
     </header>
     {player.track ? <>
-      {!loading && !error && lyrics.lines.length ? <TimedLyrics key={player.trackId} lines={lyrics.lines} untimed={lyrics.untimed} current={current} content={text} onSeek={player.seek} player={player} /> : <div className="lyrics-body" aria-busy={loading}>{loading ? <div className="empty-state" role="status"><div className="empty-symbol"><LoaderCircle size={32} className="spin" /></div><h3>歌词加载中…</h3></div> : error ? <Empty title="歌词加载失败" text={error}><button className="button secondary" onClick={reload}>重试</button></Empty> : text.trim() ? <p className="plain-lyrics">{lyrics.plain}</p> : <Empty title="此曲目没有歌词"><div className="lyrics-empty-actions"><button className="button secondary" disabled={!!savingId} onClick={() => onEdit(player.track!)}>添加歌词</button><button className="button secondary" disabled={!!savingId} aria-busy={savingId === player.trackId} onClick={() => { void addInstrumental(); }}>{savingId === player.trackId && <LoaderCircle size={14} className="spin" />}纯音乐</button></div></Empty>}</div>}
+      {!loading && !error && lyrics.lines.length ? <TimedLyrics key={player.trackId} lines={lyrics.lines} untimed={lyrics.untimed} current={current} clockRevision={clockRevision} content={text} onSeek={player.seek} player={player} /> : <div className="lyrics-body" aria-busy={loading}>{loading ? <div className="empty-state" role="status"><div className="empty-symbol"><LoaderCircle size={32} className="spin" /></div><h3>歌词加载中…</h3></div> : error ? <Empty title="歌词加载失败" text={error}><button className="button secondary" onClick={reload}>重试</button></Empty> : text.trim() ? <p className="plain-lyrics">{lyrics.plain}</p> : <Empty title="此曲目没有歌词"><div className="lyrics-empty-actions"><button className="button secondary" disabled={!!savingId} onClick={() => onEdit(player.track!)}>添加歌词</button><button className="button secondary" disabled={!!savingId} aria-busy={savingId === player.trackId} onClick={() => { void addInstrumental(); }}>{savingId === player.trackId && <LoaderCircle size={14} className="spin" />}纯音乐</button></div></Empty>}</div>}
       {(lyrics.lines.length > 0 || saveError?.trackId === player.trackId) && <footer className="lyrics-footer">
         {saveError?.trackId === player.trackId && <p className="error-text" role="alert">{saveError.message}</p>}
         {lyrics.lines.length > 0 && <div className="lyrics-offset" aria-busy={savingId === player.trackId}>

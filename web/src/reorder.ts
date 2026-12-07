@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { flushSync } from 'react-dom';
 import type { Track } from './types';
 import { duration } from './utils';
@@ -17,7 +17,7 @@ export function useReorder(tracks: Track[], onReorder?: Reorder) {
   const busy = useRef(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [saving, setSaving] = useState<number | null>(null);
-  const order = JSON.stringify(tracks.map(track => track.id));
+  const order = useMemo(() => onReorder ? JSON.stringify(tracks.map(track => track.id)) : '', [tracks, !!onReorder]);
   const rows = () => [...root.current?.querySelectorAll<HTMLElement>('[data-reorder-index]') || []];
   const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const top = (row: HTMLElement) => row.getBoundingClientRect().top - root.current!.getBoundingClientRect().top + root.current!.scrollTop;

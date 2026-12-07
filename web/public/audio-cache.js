@@ -3,14 +3,19 @@ const AUDIO_FILE_LIMIT = 128 * 1024 * 1024;
 const AUDIO_CACHE_LIMIT = 256 * 1024 * 1024;
 const AUDIO_CACHE_COUNT = 8;
 const AUDIO_CHUNK = 2 * 1024 * 1024;
-const AUDIO_FIRST = 128 * 1024;
-const AUDIO_NEXT_RATE = 64 * 1024;
+const AUDIO_NEXT_CHUNK = 512 * 1024;
+const AUDIO_NEXT_RATE = 128 * 1024;
+const AUDIO_NEXT_FULL_RATE = 256 * 1024;
 const audioEntries = new Map();
 const audioClients = new Map();
 const audioEditors = new Map();
+const audioChecks = new Map();
 let audioStorage = Promise.resolve();
 let audioNetwork = Promise.resolve();
 let audioPumping;
+let audioPumpWake;
+let audioPumpTimer;
+let audioPumpDirty = false;
 let audioForeground = 0;
 let audioPageUntil = 0;
 let audioActive;
@@ -94,7 +99,7 @@ function audioPlan(entry) {
   const editor = audioEditorStates().some(state => state.url === entry.url);
   if (!current.length && !next.length && !editor) return;
   const urgent = current.some(state => state.seeking || state.ahead < 12);
-  if (!urgent && (audioForeground || Date.now() < audioPageUntil)) return;
+  if (!urgent && audioForeground > 0) return;
   let start = audioMissing(entry, 0);
   for (const consumer of [...entry.consumers].reverse()) {
     if (consumer.offset <= consumer.end && audioMissing(entry, consumer.offset) === consumer.offset) {
@@ -105,13 +110,13 @@ function audioPlan(entry) {
   if (start >= entry.size) return;
   const rate = Math.max(16 * 1024, ...current.map(state => state.rate || entry.rate));
   const fullNext = next.some(state => state.complete);
-  const nextLimit = Math.min(entry.size, Math.max(256 * 1024, Math.ceil(entry.rate * 12)) + AUDIO_FIRST);
+  const nextLimit = Math.min(entry.size, Math.max(AUDIO_NEXT_CHUNK, Math.ceil(entry.rate * 12) + 128 * 1024));
   if (!current.length && !editor && !fullNext && entry.received >= nextLimit) return;
-  const due = Math.max(entry.retryAt, urgent || editor ? 0 : entry.paceAt);
-  const length = current.length || editor ? AUDIO_CHUNK : Math.min(AUDIO_FIRST, fullNext ? AUDIO_FIRST : nextLimit - entry.received);
+  const due = Math.max(entry.retryAt, urgent || editor ? 0 : Math.max(entry.paceAt, audioPageUntil));
+  const length = current.length || editor || fullNext ? AUDIO_CHUNK : Math.min(AUDIO_NEXT_CHUNK, nextLimit - entry.received);
   const { part } = audioPart(entry, start);
   return { entry, start, end: Math.min(entry.size - 1, start + length - 1, part ? part.start - 1 : entry.size - 1),
-    due, priority: urgent ? 0 : current.length || editor ? 1 : 2, rate: urgent || editor ? 0 : current.length ? rate * 1.25 : AUDIO_NEXT_RATE };
+    due, priority: urgent ? 0 : current.length || editor ? 1 : 2, rate: urgent || editor ? 0 : current.length ? rate * 1.25 : fullNext ? AUDIO_NEXT_FULL_RATE : AUDIO_NEXT_RATE };
 }
 
 function audioWithNetwork(task) {
@@ -155,22 +160,31 @@ async function audioRead(entry, response, start, end) {
 
 async function audioPumpLoop() {
   while (true) {
+    audioPumpDirty = false;
     const plans = [...audioEntries.values()].map(audioPlan).filter(Boolean);
     if (!plans.length) return;
     const now = Date.now();
     const ready = plans.filter(plan => plan.due <= now).sort((a, b) => a.priority - b.priority || a.entry.at - b.entry.at);
-    if (!ready.length) { await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(1, Math.min(...plans.map(plan => plan.due)) - now)))); continue; }
+    if (!ready.length) {
+      const delay = Math.max(1, Math.min(...plans.map(plan => plan.due)) - now);
+      await new Promise(resolve => {
+        audioPumpWake = resolve;
+        audioPumpTimer = setTimeout(() => { audioPumpTimer = undefined; audioPumpWake = undefined; resolve(); }, delay);
+      });
+      continue;
+    }
     const plan = ready[0];
     const entry = plan.entry;
     await audioWithNetwork(async () => {
-      if (!audioPlan(entry)) return;
+      const activePlan = audioPlan(entry);
+      if (!activePlan || activePlan.due > Date.now()) return;
       const started = Date.now(), before = entry.received;
       entry.abort = new AbortController(); audioActive = entry;
       try {
         const response = await fetch(entry.url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error',
           signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(45000)]),
-          headers: { Range: `bytes=${plan.start}-${plan.end}`, 'If-Range': entry.etag } });
-        await audioRead(entry, response, plan.start, plan.end);
+          headers: { Range: `bytes=${activePlan.start}-${activePlan.end}`, 'If-Range': entry.etag } });
+        await audioRead(entry, response, activePlan.start, activePlan.end);
         entry.failures = 0; entry.retryAt = 0;
       } catch (error) {
         if (!entry.abort.signal.aborted) {
@@ -179,7 +193,7 @@ async function audioPumpLoop() {
           if (error.terminal || entry.failures > 3) { entry.error = error; audioWake(entry); }
         }
       } finally {
-        if (plan.rate) entry.paceAt = Math.max(Date.now(), started + (entry.received - before) / plan.rate * 1000);
+        if (activePlan.rate) entry.paceAt = Math.max(Date.now(), started + (entry.received - before) / activePlan.rate * 1000);
         audioActive = undefined; entry.abort = undefined;
       }
     });
@@ -187,8 +201,20 @@ async function audioPumpLoop() {
 }
 
 function audioPump() {
-  if (!audioPumping) audioPumping = audioPumpLoop().finally(() => { audioPumping = undefined; });
+  if (!audioPumping) {
+    audioPumping = audioPumpLoop().finally(() => {
+      audioPumping = undefined;
+      if (audioPumpDirty) { audioPumpDirty = false; audioPump(); }
+    });
+  }
   return audioPumping;
+}
+
+function audioWakePump() {
+  if (audioPumpTimer) { clearTimeout(audioPumpTimer); audioPumpTimer = undefined; }
+  if (audioPumpWake) { const wake = audioPumpWake; audioPumpWake = undefined; wake(); }
+  else if (audioPumping) audioPumpDirty = true;
+  return audioPump();
 }
 
 function audioBody(entry, start, end) {
@@ -209,7 +235,7 @@ function audioBody(entry, start, end) {
         }
         if (entry.error) { finish(); controller.error(entry.error); return; }
         const waiting = new Promise(resolve => entry.waiters.add(resolve));
-        void audioPump();
+        void audioWakePump();
         await waiting;
       }
     },
@@ -247,8 +273,20 @@ function audioPersist(entry) {
 }
 
 async function audioCheck(request, url) {
-  return fetch(url, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
+  let pending = audioChecks.get(url);
+  if (!pending) {
+    pending = fetch(url, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.timeout(15000) }).finally(() => { if (audioChecks.get(url) === pending) audioChecks.delete(url); });
+    audioChecks.set(url, pending);
+  }
+  const response = await new Promise((resolve, reject) => {
+    if (request.signal?.aborted) { reject(request.signal.reason || new DOMException('Aborted', 'AbortError')); return; }
+    const onAbort = () => reject(request.signal.reason || new DOMException('Aborted', 'AbortError'));
+    request.signal?.addEventListener('abort', onAbort, { once: true });
+    pending.then(res => { request.signal?.removeEventListener('abort', onAbort); resolve(res); },
+      err => { request.signal?.removeEventListener('abort', onAbort); reject(err); });
+  });
+  return response.clone();
 }
 
 async function audioLoad(request, url) {
@@ -270,7 +308,7 @@ async function audioLoad(request, url) {
     const abort = new AbortController();
     const start = Number(/^bytes=(\d+)-/.exec(request.headers.get('Range') || '')?.[1] || 0);
     const current = audioEditorStates().some(state => state.url === url) || audioStates().some(state => state.current === url && state.playing);
-    const length = current ? AUDIO_CHUNK : AUDIO_FIRST;
+    const length = current ? AUDIO_CHUNK : AUDIO_NEXT_CHUNK;
     const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45000)]), headers: { Range: `bytes=${start}-${start + length - 1}` } });
     if (!response.ok) { resolve({ response }); return; }
     const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
@@ -316,13 +354,13 @@ async function audioFetch(event, url) {
     catch (error) { if (audioEntries.get(url) === pending) audioEntries.delete(url); throw error; }
     if (!loaded.entry) { audioEntries.delete(url); return loaded.response; }
     entry = loaded.entry; audioEntries.set(url, entry);
-    if (loaded.download) event.waitUntil(loaded.download.then(() => audioPump()));
+    if (loaded.download) event.waitUntil(loaded.download.then(() => audioWakePump()));
   }
   entry.at = Date.now();
   const range = audioRange(request.headers.get('Range'), entry.size);
   if (!range) return fetch(request);
   const response = audioResponse(entry, range);
-  event.waitUntil(audioPump());
+  event.waitUntil(audioWakePump());
   return response;
 }
 
@@ -350,7 +388,7 @@ self.addEventListener('message', event => {
     if (!plan || urgentElsewhere && !activeUrgent) audioActive.abort?.abort();
   }
   for (const entry of audioEntries.values()) if (!entry.loading) audioWake(entry);
-  event.waitUntil(audioPump());
+  event.waitUntil(audioWakePump());
 });
 
 self.addEventListener('fetch', event => {
@@ -363,13 +401,14 @@ self.addEventListener('fetch', event => {
   }
   const path = new URL(event.request.url).pathname;
   if (event.request.method !== 'GET' || !/^\/lilt\/api\/(library$|tracks\/[^/]+\/(cover|lyrics)$)/.test(path)) return;
-  audioForeground++; audioPageUntil = Date.now() + 1000;
+  const holdMs = path.endsWith('/library') ? 1000 : 300;
+  audioForeground++;
+  audioPageUntil = Math.max(audioPageUntil, Date.now() + holdMs);
   event.respondWith((async () => {
     try {
       const response = await fetch(event.request);
-      // Keep speculation suspended until the small foreground response has transferred.
-      if (response.body) await response.clone().arrayBuffer();
+      audioPageUntil = Math.max(audioPageUntil, Date.now() + holdMs);
       return response;
-    } finally { audioForeground--; event.waitUntil(audioPump()); }
+    } finally { audioForeground--; event.waitUntil(audioWakePump()); }
   })());
 });

@@ -8,9 +8,31 @@ export function longDuration(value: number): string { return value >= 3600 ? `${
 export function bytes(value: number): string { return value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(1)} GB` : value >= 1024 ** 2 ? `${(value / 1024 ** 2).toFixed(1)} MB` : `${Math.round(value / 1024)} KB`; }
 export function date(value: string): string { return value ? new Date(value).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' }) : '未播放'; }
 export function normalize(value: string): string { return value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase(); }
+const normalizedHaystack = new WeakMap<Track, string>();
+let lastQuery = '';
+let lastQueryTerms: string[] = [];
+
+function queryTerms(query: string): string[] {
+  if (query === lastQuery) return lastQueryTerms;
+  lastQuery = query;
+  lastQueryTerms = query.trim() ? normalize(query).split(/\s+/).filter(Boolean) : [];
+  return lastQueryTerms;
+}
+
+function trackHaystack(track: Track): string {
+  let cached = normalizedHaystack.get(track);
+  if (cached === undefined) {
+    cached = normalize([track.title, track.artist, track.album, track.version, track.genre, track.searchText, ...(track.tags || []), ...(track.aliases || [])].join(' '));
+    normalizedHaystack.set(track, cached);
+  }
+  return cached;
+}
+
 export function matches(track: Track, query: string): boolean {
-  const haystack = normalize([track.title, track.artist, track.album, track.version, track.genre, track.searchText, ...(track.tags || []), ...(track.aliases || [])].join(' '));
-  return normalize(query).split(/\s+/).filter(Boolean).every(part => haystack.includes(part));
+  const terms = queryTerms(query);
+  if (!terms.length) return true;
+  const haystack = trackHaystack(track);
+  return terms.every(part => haystack.includes(part));
 }
 export function identity(): string { return globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`; }
 export function readLocal<T>(key: string, fallback: T): T { try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback; } catch { return fallback; } }

@@ -1,5 +1,5 @@
 import { ListMusic, MoreHorizontal, Play, RefreshCw, Search, X } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Artwork, Empty, Pill } from './components';
 import type { Album, Artist, Library, Track } from './types';
 import { longDuration, matches, normalize } from './utils';
@@ -13,12 +13,12 @@ type ArtistBrowserProps = {
 };
 
 export function ArtistBrowser({ library, artistId, query, tag, loading, onSelect, onTag, onRefresh, onPlay, onEnqueue, onOpenAlbum, onAlbumActions, renderTracks }: ArtistBrowserProps) {
-  const trackIndex = new Map(library.tracks.map(track => [track.id, track]));
-  const baseArtists = library.artists.filter(artist => !query || artist.trackIds.some(id => {
+  const trackIndex = useMemo(() => new Map(library.tracks.map(track => [track.id, track])), [library.tracks]);
+  const baseArtists = useMemo(() => !query ? library.artists : library.artists.filter(artist => artist.trackIds.some(id => {
     const track = trackIndex.get(id);
     return track && matches(track, query);
-  }));
-  const multiCount = baseArtists.filter(item => item.trackCount !== 1).length;
+  })), [library.artists, trackIndex, query]);
+  const multiCount = useMemo(() => baseArtists.filter(item => item.trackCount !== 1).length, [baseArtists]);
   const singleCount = baseArtists.length - multiCount;
   const initialTarget = artistId ? library.artists.find(item => item.id === artistId) : undefined;
   const [scope, setScope] = useState<'multi' | 'single' | 'all'>(() => initialTarget?.trackCount === 1 ? 'single' : 'multi');
@@ -31,18 +31,20 @@ export function ArtistBrowser({ library, artistId, query, tag, loading, onSelect
     syncedArtist.current = artistId;
     setScope(old => old === 'all' || (old === 'single') === (target.trackCount === 1) ? old : target.trackCount === 1 ? 'single' : 'multi');
   }, [artistId, library.artists]);
-  const localTerms = normalize(localQuery).split(/\s+/).filter(Boolean);
+  const localTerms = useMemo(() => normalize(localQuery).split(/\s+/).filter(Boolean), [localQuery]);
   const effectiveScope = multiCount === 0 ? 'all' : scope;
-  const visibleArtists = localTerms.length
+  const visibleArtists = useMemo(() => localTerms.length
     ? baseArtists.filter(item => localTerms.every(term => normalize(item.name).includes(term)))
-    : query ? baseArtists : baseArtists.filter(item => effectiveScope === 'all' || (effectiveScope === 'single') === (item.trackCount === 1));
+    : query ? baseArtists : baseArtists.filter(item => effectiveScope === 'all' || (effectiveScope === 'single') === (item.trackCount === 1)), [baseArtists, localTerms, query, effectiveScope]);
   const artist = artistId ? library.artists.find(item => item.id === artistId) : (visibleArtists[0] || baseArtists[0]);
-  const artistIds = new Set(artist?.trackIds);
-  const groups = library.albums
-    .map(album => ({ album, tracks: album.trackIds.map(id => trackIndex.get(id)).filter((track): track is Track => !!track && artistIds.has(track.id) && matches(track, query) && (!tag || track.tags?.includes(tag))) }))
-    .filter(group => group.tracks.length)
-    .sort((a, b) => b.album.year - a.album.year || a.album.title.localeCompare(b.album.title, 'zh-CN') || a.album.id.localeCompare(b.album.id));
-  const tracks = groups.flatMap(group => group.tracks);
+  const groups = useMemo(() => {
+    const artistIds = new Set(artist?.trackIds);
+    return library.albums
+      .map(album => ({ album, tracks: album.trackIds.map(id => trackIndex.get(id)).filter((track): track is Track => !!track && artistIds.has(track.id) && matches(track, query) && (!tag || track.tags?.includes(tag))) }))
+      .filter(group => group.tracks.length)
+      .sort((a, b) => b.album.year - a.album.year || a.album.title.localeCompare(b.album.title, 'zh-CN') || a.album.id.localeCompare(b.album.id));
+  }, [library.albums, artist, trackIndex, query, tag]);
+  const tracks = useMemo(() => groups.flatMap(group => group.tracks), [groups]);
   const renderArtist = (item: Artist) => <button key={item.id} className={`artist-entry ${artist?.id === item.id ? 'active' : ''}`} aria-current={artist?.id === item.id ? 'true' : undefined} onClick={() => onSelect(item)}>
     <Artwork url={item.coverUrl} className="round" /><span><strong>{item.name}</strong><small>{item.albumCount} 张专辑 · {item.trackCount} 首</small></span>
   </button>;

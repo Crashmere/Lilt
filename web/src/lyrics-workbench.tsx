@@ -4,7 +4,7 @@ import './lyrics-workbench.css';
 import { Modal } from './components';
 import { ApiError, json, messageOf, read, request } from './api';
 import type { Track } from './types';
-import type { Player } from './player';
+import { useClockRevision, type Player } from './player';
 import { identity, parseLyrics, type LyricLine } from './utils';
 import { peekCachedLyrics, useActiveLyric } from './lyrics';
 import { LyricText } from './lyric-text';
@@ -36,6 +36,7 @@ const isTyping = (target: HTMLElement) => target.isContentEditable || !!target.c
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25] as const;
 const STEP_OPTIONS = [10, 50, 100, 200, 500, 1000] as const;
 const EMPTY_LINES: EditLine[] = [];
+const EMPTY_WORDS: NonNullable<LyricLine['words']> = [];
 const EMPTY_CANDIDATE: CandidateState = { applied: false };
 const formatStep = (ms: number) => ms >= 1000 ? `${ms / 1000}s` : `${ms}ms`;
 
@@ -105,16 +106,16 @@ function TimeInput({ value, onChange, label, disabled, required = false, classNa
 
 /** Isolated 60fps clock: updates DOM directly during playback so the row list never re-renders on clock ticks. */
 const WorkbenchClock = memo(function WorkbenchClock({
-  ownPlayback, playing, position, getPosition, duration,
+  ownPlayback, playing, clockRevision, getPosition, duration,
 }: {
-  ownPlayback: boolean; playing: boolean; position: number; getPosition: () => number; duration: number;
+  ownPlayback: boolean; playing: boolean; clockRevision: number; getPosition: () => number; duration: number;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
   const paintRef = useRef<() => void>(() => undefined);
   paintRef.current = () => {
     if (ref.current) ref.current.textContent = timeLabel(ownPlayback ? getPosition() * 1000 : 0);
   };
-  useLayoutEffect(() => { paintRef.current(); }, [ownPlayback, playing, position]);
+  useLayoutEffect(() => { paintRef.current(); }, [ownPlayback, playing, clockRevision]);
   useEffect(() => {
     if (!ownPlayback || !playing) return;
     let frame = 0;
@@ -130,18 +131,18 @@ const WorkbenchClock = memo(function WorkbenchClock({
 
 /** Isolated live karaoke preview strip so word-level highlights never re-render the lyric sheet. */
 const WorkbenchPreviewStrip = memo(function WorkbenchPreviewStrip({
-  lines, fullyTimed, ownPlayback, playing, position, getPosition,
+  lines, fullyTimed, ownPlayback, playing, clockRevision, getPosition, getPlaybackRate,
 }: {
-  lines: LyricLine[]; fullyTimed: boolean; ownPlayback: boolean; playing: boolean; position: number; getPosition: () => number;
+  lines: LyricLine[]; fullyTimed: boolean; ownPlayback: boolean; playing: boolean; clockRevision: number; getPosition: () => number; getPlaybackRate: () => number;
 }) {
   const active = ownPlayback && playing;
-  const current = useActiveLyric(lines, position, getPosition, active);
-  const words = useMemo(() => lines.flatMap(line => line.words || []), [lines]);
-  const currentWord = useActiveLyric(words, position, getPosition, active);
+  const current = useActiveLyric(lines, clockRevision, getPosition, active, getPlaybackRate);
   const currLine = ownPlayback && current >= 0 ? lines[current] : undefined;
+  const activeWords = useMemo(() => currLine?.words || EMPTY_WORDS, [currLine]);
+  const currentWord = useActiveLyric(activeWords, clockRevision, getPosition, active, getPlaybackRate);
   const prevLine = ownPlayback && current > 0 ? lines[current - 1] : undefined;
   const nextLine = ownPlayback && current >= 0 ? lines[current + 1] : lines[0];
-  const sungThrough = words[currentWord]?.time ?? -Infinity;
+  const sungThrough = activeWords[currentWord]?.time ?? -Infinity;
 
   return <div className="lyric-preview-strip" aria-label="歌词试听预览">
     {!fullyTimed && <span className="lyric-partial-tag">局部预览</span>}
@@ -382,7 +383,8 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
   const stampTarget = useMemo(() => doc.lines.find(line => line.id === stampId), [doc.lines, stampId]);
   const stampUnavailable = !stampTarget ? '点击行号选择打点目标' : stampTarget.locked ? '先解锁这句锚点再打点' : stampTarget.translation ? '译文跟随原文，请选择原文打点' : stampTarget.credit ? '署名行不参与打点' : '';
   const ownPlayback = player.trackId === track.id;
-  const current = useActiveLyric(preview.lines, player.position, player.getPosition, player.playing && ownPlayback);
+  const clockRevision = useClockRevision(player);
+  const current = useActiveLyric(preview.lines, clockRevision, player.getPosition, player.playing && ownPlayback, player.getPlaybackRate);
   const playingTime = ownPlayback && current >= 0 ? preview.lines[current]?.time : undefined;
 
   const results = useMemo(() => new Map(job?.results?.map(result => [result.id, result])), [job?.results]);
@@ -1133,7 +1135,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
           <button type="button" className={`studio-play-btn ${ownPlayback && player.playRequested ? 'is-playing' : ''}`} aria-label="校准试听" title="播放 / 暂停 (Space)" aria-busy={ownPlayback && player.loading} onClick={toggleAudition}>
             {ownPlayback && player.loading ? <LoaderCircle size={16} className="spin" /> : ownPlayback && player.playRequested ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
           </button>
-          <WorkbenchClock ownPlayback={ownPlayback} playing={player.playing} position={player.position} getPosition={player.getPosition} duration={audioTrack.duration} />
+          <WorkbenchClock ownPlayback={ownPlayback} playing={player.playing} clockRevision={clockRevision} getPosition={player.getPosition} duration={audioTrack.duration} />
           <span className={`lyric-play-context ${ownPlayback && player.auditionTrack ? 'is-audition' : ''}`}>
             {ownPlayback ? player.auditionTrack ? '校准试听' : '队列播放' : player.playRequested ? '队列播放其他曲目' : '尚未试听'}
           </span>
@@ -1191,7 +1193,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
                 range={range}
                 view={waveView}
                 onView={setWaveView}
-                position={ownPlayback && !player.playing ? player.position * 1000 : 0}
+                position={ownPlayback && !player.playing ? player.getPosition() * 1000 : 0}
                 getPosition={getAudioPositionMs}
                 playing={ownPlayback && player.playing}
                 onSelect={handleWaveSelect}
@@ -1213,7 +1215,7 @@ export function LyricsWorkbench({ track, player, onClose, onSaved }: { track: Tr
         </div>
 
         {/* Compact 1-Line Live Karaoke Strip */}
-        <WorkbenchPreviewStrip lines={preview.lines} fullyTimed={preview.fullyTimed} ownPlayback={ownPlayback} playing={player.playing} position={player.position} getPosition={player.getPosition} />
+        <WorkbenchPreviewStrip lines={preview.lines} fullyTimed={preview.fullyTimed} ownPlayback={ownPlayback} playing={player.playing} clockRevision={clockRevision} getPosition={player.getPosition} getPlaybackRate={player.getPlaybackRate} />
       </section>
 
       {/* 3. MAIN WORKSPACE: PRIMARY LYRIC SHEET + FOCUSED INSPECTOR */}

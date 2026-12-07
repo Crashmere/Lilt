@@ -1,34 +1,68 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { messageOf, read } from './api';
 import type { Track } from './types';
-import type { LyricLine } from './utils';
 
-export function useActiveLyric(lines: LyricLine[], position: number, getPosition: () => number, playing: boolean): number {
-  function at(time: number): number {
-    let index = lines.length - 1;
-    while (index >= 0 && lines[index].time > time) index--;
-    return index;
+function lyricIndexAt(lines: readonly { time: number }[], time: number): number {
+  let index = lines.length - 1;
+  while (index >= 0 && lines[index].time > time) index--;
+  return index;
+}
+
+function nextLyricTime(lines: readonly { time: number }[], index: number, time: number): number {
+  let next = Infinity;
+  for (let i = Math.max(0, index + 1); i < lines.length; i++) {
+    const candidate = lines[i].time;
+    if (candidate > time && candidate < next) next = candidate;
   }
-  const [current, setCurrent] = useState(() => at(position));
-  const synchronize = useRef<() => void>(() => undefined);
-  synchronize.current = () => { setCurrent(at(getPosition())); };
+  return next;
+}
+
+export function useActiveLyric(
+  lines: readonly { time: number }[],
+  clockRevision: number,
+  getPosition: () => number,
+  playing: boolean,
+  getPlaybackRate?: () => number,
+): number {
+  const [current, setCurrent] = useState(() => lyricIndexAt(lines, getPosition()));
+  const linesRef = useRef(lines);
+  const getPositionRef = useRef(getPosition);
+  const getPlaybackRateRef = useRef(getPlaybackRate);
+  linesRef.current = lines;
+  getPositionRef.current = getPosition;
+  getPlaybackRateRef.current = getPlaybackRate;
   const timed = lines.length > 0;
 
-  useLayoutEffect(() => { synchronize.current(); }, [lines, position]);
+  useLayoutEffect(() => { setCurrent(lyricIndexAt(lines, getPositionRef.current())); }, [lines, clockRevision]);
   useEffect(() => {
-    let frame = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastSampled = -Infinity;
+    const clear = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
     const sample = () => {
-      frame = 0;
-      synchronize.current();
+      clear();
       // Read the media clock, never elapsed wall time: buffering and suspension must not advance lyrics.
-      if (timed && playing && document.visibilityState === 'visible') frame = requestAnimationFrame(sample);
+      const now = getPositionRef.current();
+      const currentLines = linesRef.current;
+      const index = lyricIndexAt(currentLines, now);
+      setCurrent(index);
+      if (!timed || !playing || document.visibilityState !== 'visible') return;
+      const next = nextLyricTime(currentLines, index, now);
+      if (!Number.isFinite(next)) return;
+      const rate = Math.max(0.25, getPlaybackRateRef.current?.() || 1);
+      const remainingMs = (next - now) / rate * 1000;
+      let delay: number;
+      if (now <= lastSampled) delay = Math.max(200, Math.min(2000, remainingMs));
+      else if (remainingMs > 200) delay = Math.min(2000, remainingMs - 30);
+      else delay = Math.max(12, Math.ceil(remainingMs) + 4);
+      lastSampled = now;
+      timer = setTimeout(sample, delay);
     };
-    const resume = () => { cancelAnimationFrame(frame); sample(); };
+    const resume = () => { lastSampled = -Infinity; sample(); };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('pageshow', resume);
     resume();
-    return () => { cancelAnimationFrame(frame); document.removeEventListener('visibilitychange', resume); window.removeEventListener('pageshow', resume); };
-  }, [playing, timed]);
+    return () => { clear(); document.removeEventListener('visibilitychange', resume); window.removeEventListener('pageshow', resume); };
+  }, [playing, timed, clockRevision, lines]);
 
   return current;
 }

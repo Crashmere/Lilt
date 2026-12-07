@@ -48,6 +48,7 @@
   .mv-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 24px 16px; }
   .mv-player.modal { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
   .mv-stage { aspect-ratio: 4 / 3; }
+  .mv-center-play { backdrop-filter: none; background: #202520c8; }
   .mv-controls { padding: 32px 10px 10px; }
   .mv-control-row { gap: 3px; flex-wrap: wrap; }
   .mv-control-row .icon-button { width: 28px; height: 28px; }

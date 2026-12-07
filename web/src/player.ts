@@ -1,9 +1,16 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { isTransient, streamURL } from './api';
 import { recordHistory } from './storage';
 import type { PlayerState, Track } from './types';
 import { identity, readLocal, writeLocal } from './utils';
 import { useLyrics } from './lyrics';
+
+export type PlaybackClock = {
+  position: number;
+  bufferedEnd: number;
+  playbackRate: number;
+  revision: number;
+};
 
 type Session = { id: string; trackId: string; seconds: number; lastPosition: number };
 type Lease = { tabId: string; updatedAt: number; playing: boolean };
@@ -30,11 +37,12 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const cacheReady = useRef(false);
   const prefetching = useRef(false);
   const [snapshot, setSnapshot] = useState(initialState);
-  const [position, setPosition] = useState(snapshot.position || 0);
+  const clockRef = useRef<PlaybackClock>({ position: snapshot.position || 0, bufferedEnd: 0, playbackRate: 1, revision: 0 });
+  const clockListeners = useRef(new Set<() => void>());
+  const revisionListeners = useRef(new Set<() => void>());
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
   const [playRequested, setPlayRequested] = useState(false);
-  const [bufferedEnd, setBufferedEnd] = useState(0);
   const [lyricsNextId, setLyricsNextId] = useState('');
   const [failure, setFailure] = useState('');
   const [conflict, setConflict] = useState(false);
@@ -55,11 +63,41 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const recoveryPosition = useRef(0);
   const pendingStart = useRef<{ ids: string[]; index: number; start: number } | null>(null);
   const pendingAudition = useRef<{ target: Track; start: number } | null>(null);
+  const lastWorkerState = useRef({ key: '', at: 0 });
+  const lastPersist = useRef({ at: 0, key: '' });
+  const snapshotMounted = useRef(false);
+
+  function updateClock(next: Partial<PlaybackClock>, bumpRevision = false): void {
+    const current = clockRef.current;
+    const position = next.position ?? current.position;
+    const bufferedEnd = next.bufferedEnd ?? current.bufferedEnd;
+    const playbackRate = next.playbackRate ?? current.playbackRate;
+    const revision = bumpRevision ? current.revision + 1 : current.revision;
+    if (position === current.position && bufferedEnd === current.bufferedEnd && playbackRate === current.playbackRate && revision === current.revision) return;
+    clockRef.current = { position, bufferedEnd, playbackRate, revision };
+    for (const listener of clockListeners.current) listener();
+    if (revision !== current.revision) {
+      for (const listener of revisionListeners.current) listener();
+    }
+  }
+  const subscribeClock = useCallback((listener: () => void) => {
+    clockListeners.current.add(listener);
+    return () => { clockListeners.current.delete(listener); };
+  }, []);
+  const getClock = useCallback(() => clockRef.current, []);
+  const subscribeRevision = useCallback((listener: () => void) => {
+    revisionListeners.current.add(listener);
+    return () => { revisionListeners.current.delete(listener); };
+  }, []);
+  const getRevision = useCallback(() => clockRef.current.revision, []);
+  const getPlaybackRate = useCallback(() => audioRef.current?.playbackRate || 1, []);
+
+  const trackById = useMemo(() => new Map(tracks.map(item => [item.id, item])), [tracks]);
   const trackId = auditionTrack?.id || snapshot.queueIds[snapshot.queueIndex] || '';
-  const track = tracks.find(item => item.id === trackId) || auditionTrack;
-  const queue = snapshot.queueIds.map(id => tracks.find(item => item.id === id)).filter((item): item is Track => !!item);
+  const track = trackById.get(trackId) || auditionTrack;
+  const queue = useMemo(() => snapshot.queueIds.map(id => trackById.get(id)).filter((item): item is Track => !!item), [snapshot.queueIds, trackById]);
   const nextId = auditionTrack || snapshot.repeat === 'one' ? '' : snapshot.queueIds[snapshot.queueIndex + 1] || (snapshot.repeat === 'all' && !snapshot.shuffle ? snapshot.queueIds[0] : '');
-  const nextTrack = tracks.find(item => item.id === nextId && item.id !== trackId);
+  const nextTrack = nextId && nextId !== trackId ? trackById.get(nextId) : undefined;
   const lyrics = useLyrics(track);
   useLyrics(nextTrack?.id === lyricsNextId ? nextTrack : undefined);
 
@@ -69,7 +107,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (prepared) { prepared.audio.removeAttribute('src'); prepared.audio.load(); }
   }
 
-  const updatePrefetch = useEffectEvent(() => {
+  const updatePrefetch = useEffectEvent((force = false) => {
     const audio = audioRef.current;
     const worker = navigator.serviceWorker?.controller;
     if (!audio || !worker || !cacheReady.current) return;
@@ -87,8 +125,15 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       const standby = audio === primaryAudio.current ? secondaryAudio.current : primaryAudio.current;
       if (standby) warm.current = { trackId: nextTrack.id, url: streamURL(nextTrack, true), audio: standby };
     }
-    worker.postMessage({ type: 'lilt-audio-state', current: source.current.url, next: warm.current?.url || '', prefetch: prefetching.current, playing: intent.current.play,
-      ahead, complete, seeking: audio.seeking || audio.readyState < 3, rate: track && track.duration > 0 ? track.size / track.duration : 0 });
+    const seeking = audio.seeking || audio.readyState < 3;
+    const lowAhead = !complete && ahead < PREFETCH_STOP;
+    const stateKey = `${source.current.url}|${warm.current?.url || ''}|${prefetching.current ? 1 : 0}|${intent.current.play ? 1 : 0}|${complete ? 1 : 0}|${seeking ? 1 : 0}|${lowAhead ? 1 : 0}`;
+    const now = Date.now();
+    if (force || stateKey !== lastWorkerState.current.key || (intent.current.play && now - lastWorkerState.current.at >= 2500)) {
+      worker.postMessage({ type: 'lilt-audio-state', current: source.current.url, next: warm.current?.url || '', prefetch: prefetching.current, playing: intent.current.play,
+        ahead, complete, seeking, rate: track && track.duration > 0 ? track.size / track.duration : 0 });
+      lastWorkerState.current = { key: stateKey, at: now };
+    }
     if (warm.current && !warm.current.audio.getAttribute('src')) {
       warm.current.audio.preload = 'auto'; warm.current.audio.src = warm.current.url; warm.current.audio.load();
     }
@@ -137,15 +182,19 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     source.current = { trackId: nextTrack.id, url, fill: autoplay };
     if (session.current.trackId !== nextTrack.id) session.current = { id: identity(), trackId: nextTrack.id, seconds: 0, lastPosition: start };
     intent.current = { play: autoplay, position: start };
-    setPlayRequested(autoplay); setFailure(''); setBufferedEnd(0);
+    setPlayRequested(autoplay); setFailure(''); updateClock({ position: start, bufferedEnd: 0 }, true);
     initialSeekPending.current = !prepared;
     if (prepared) { if (audio.currentTime !== 0) audio.currentTime = 0; session.current.lastPosition = 0; }
     lastProgress.current = Date.now(); recoveryPosition.current = start;
     setLoading(true);
     audio.volume = snapshot.volume;
     audio.preload = autoplay ? 'auto' : 'metadata';
-    navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-state', current: url, next: '', prefetch: false, playing: autoplay, ahead: 0, seeking: autoplay,
-      rate: nextTrack.duration > 0 ? nextTrack.size / nextTrack.duration : 0 });
+    const worker = navigator.serviceWorker?.controller;
+    if (worker) {
+      worker.postMessage({ type: 'lilt-audio-state', current: url, next: '', prefetch: false, playing: autoplay, ahead: 0, seeking: autoplay,
+        rate: nextTrack.duration > 0 ? nextTrack.size / nextTrack.duration : 0 });
+      lastWorkerState.current = { key: `${url}||0|${autoplay ? 1 : 0}|0|${autoplay ? 1 : 0}|1`, at: Date.now() };
+    }
     if (!prepared) { audio.src = url; audio.load(); }
     if (autoplay) tryPlay();
   }
@@ -183,13 +232,29 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     const audio = audioRef.current;
     return initialSeekPending.current || !audio?.getAttribute('src') ? intent.current.position : audio.currentTime;
   }
-  const syncPosition = useEffectEvent(() => { setPosition(getPosition()); });
-  const persist = useEffectEvent(() => {
+  const syncPosition = useEffectEvent((bumpRevision = false) => { updateClock({ position: getPosition() }, bumpRevision); });
+  const syncMediaPosition = useEffectEvent(() => {
+    const audio = audioRef.current;
+    if (!audio || !('mediaSession' in navigator) || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: audio.duration,
+        position: Math.max(0, Math.min(getPosition(), audio.duration)),
+        playbackRate: audio.playbackRate,
+      });
+    } catch { /* Some browsers expose only partial Media Session support. */ }
+  });
+  const persist = useEffectEvent((force = true) => {
     if (auditionRef.current) return;
     const lease = readLocal<Lease | null>('lilt.playback-lease', null);
     if (lease?.playing && lease.tabId !== tabId.current && Date.now() - lease.updatedAt < 9000) return;
-    const state: PlayerState = { ...snapshot, trackId, position: getPosition(), updatedAt: new Date().toISOString() };
+    const currentPos = getPosition();
+    const now = Date.now();
+    const key = `${trackId}|${snapshot.queueIndex}|${snapshot.queueIds.length}|${snapshot.shuffle ? 1 : 0}|${snapshot.repeat}|${snapshot.volume}|${Math.round(currentPos)}`;
+    if (!force && (now - lastPersist.current.at < 10000 || key === lastPersist.current.key)) return;
+    const state: PlayerState = { ...snapshot, trackId, position: currentPos, updatedAt: new Date(now).toISOString() };
     writeLocal('lilt.player', state);
+    lastPersist.current = { at: now, key };
   });
   const finish = useEffectEvent((completed = false) => {
     if (auditionRef.current) return;
@@ -210,13 +275,13 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     intent.current = { play: autoplay, position: Math.max(0, start) };
     setPlayRequested(autoplay); cancelRecovery(); setFailure('');
     setSnapshot(old => ({ ...old, queueIds, queueIndex: nextIndex, position: start, trackId: queueIds[nextIndex] }));
-    setPosition(start);
+    updateClock({ position: start }, true);
     session.current = { id: identity(), trackId: queueIds[nextIndex], seconds: 0, lastPosition: start };
     if (trackId === queueIds[nextIndex] && audioRef.current?.src && !audioRef.current.error) {
       audioRef.current.currentTime = start;
-      if (autoplay) { source.current.fill = true; updatePrefetch(); tryPlay(); }
+      if (autoplay) { source.current.fill = true; updatePrefetch(true); tryPlay(); }
       else audioRef.current.pause();
-    } else { const nextTrack = tracks.find(item => item.id === queueIds[nextIndex]); if (nextTrack) prepareSource(nextTrack, start, autoplay); }
+    } else { const nextTrack = trackById.get(queueIds[nextIndex]); if (nextTrack) prepareSource(nextTrack, start, autoplay); }
   }
 
   function play(takeover = false): void {
@@ -232,12 +297,12 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (audioRef.current.ended) { session.current = { id: identity(), trackId, seconds: 0, lastPosition: 0 }; seek(0); }
     intent.current.play = true;
     source.current.fill = true;
-    updatePrefetch();
+    updatePrefetch(true);
     audioRef.current.preload = 'auto'; lastProgress.current = Date.now();
     setLoading(audioRef.current.readyState < 3); tryPlay();
   }
   // Source changes can discard the native pause event, so update playback state here.
-  function pause(): void { intent.current.play = false; setPlayRequested(false); setPlaying(false); setLoading(false); cancelRecovery(); audioRef.current?.pause(); releaseLease(); persist(); updatePrefetch(); }
+  function pause(): void { intent.current.play = false; setPlayRequested(false); setPlaying(false); setLoading(false); cancelRecovery(); audioRef.current?.pause(); releaseLease(); persist(true); updatePrefetch(true); syncMediaPosition(); }
   function seek(value: number): void {
     const audio = audioRef.current;
     if (!audio) return;
@@ -246,8 +311,9 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     lastProgress.current = Date.now();
     session.current.lastPosition = next;
     audio.currentTime = next;
-    setPosition(next);
-    persist();
+    updateClock({ position: next }, true);
+    syncMediaPosition();
+    persist(true);
   }
   const next = useEffectEvent((automatic = false) => {
     if (auditionRef.current && !automatic) endAudition();
@@ -264,21 +330,21 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     finish(automatic);
     intent.current = { play: true, position: 0 };
     setPlayRequested(true);
-    setPosition(0);
+    updateClock({ position: 0 }, true);
     session.current = { id: identity(), trackId: queueIds[index], seconds: 0, lastPosition: 0 };
     setSnapshot(old => ({ ...old, queueIds, queueIndex: index, position: 0 }));
     if (queueIds[index] === source.current.trackId) { seek(0); play(); }
-    else { const nextTrack = tracks.find(item => item.id === queueIds[index]); if (nextTrack) prepareSource(nextTrack, 0, true); }
+    else { const nextTrack = trackById.get(queueIds[index]); if (nextTrack) prepareSource(nextTrack, 0, true); }
   });
   function previous(): void {
     const auditioning = !!auditionRef.current;
     if (auditioning) endAudition();
-    if (!auditioning && position > 3) { seek(0); return; }
+    if (!auditioning && getPosition() > 3) { seek(0); return; }
     if (!claim()) return;
     const index = Math.max(0, snapshot.queueIndex - 1);
     finish(); session.current = { id: identity(), trackId: snapshot.queueIds[index], seconds: 0, lastPosition: 0 };
-    setSnapshot(old => ({ ...old, queueIndex: index, position: 0 })); setPosition(0);
-    const previousTrack = tracks.find(item => item.id === snapshot.queueIds[index]); if (previousTrack) prepareSource(previousTrack, 0, true);
+    setSnapshot(old => ({ ...old, queueIndex: index, position: 0 })); updateClock({ position: 0 }, true);
+    const previousTrack = trackById.get(snapshot.queueIds[index]); if (previousTrack) prepareSource(previousTrack, 0, true);
   }
   function enqueue(ids: string[], nextUp = false): void {
     if (!snapshot.queueIds.length) { begin(ids, 0, 0, false); return; }
@@ -307,17 +373,17 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (currentIndex >= 0) {
       setSnapshot(old => ({ ...old, queueIds, queueIndex: currentIndex }));
     } else if (!entries.length) {
-      pause(); setPosition(0);
+      pause(); updateClock({ position: 0, bufferedEnd: 0 }, true);
       setSnapshot(old => ({ ...old, queueIds: [], queueIndex: 0, trackId: '', position: 0 }));
     } else {
       const following = entries.findIndex(entry => entry.index > snapshot.queueIndex);
       const queueIndex = following >= 0 ? following : entries.length - 1;
       finish(); cancelRecovery(); setFailure('');
       intent.current = { play: intent.current.play, position: 0 };
-      setPosition(0);
+      updateClock({ position: 0 }, true);
       session.current = { id: identity(), trackId: queueIds[queueIndex], seconds: 0, lastPosition: 0 };
       setSnapshot(old => ({ ...old, queueIds, queueIndex, trackId: queueIds[queueIndex], position: 0 }));
-      const nextTrack = tracks.find(item => item.id === queueIds[queueIndex]);
+      const nextTrack = trackById.get(queueIds[queueIndex]);
       if (nextTrack) prepareSource(nextTrack, 0, intent.current.play);
     }
   }
@@ -330,6 +396,8 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
 
   function setPlaybackRate(rate: number): void {
     for (const ref of audioRefs) if (ref.current) { ref.current.playbackRate = rate; ref.current.preservesPitch = true; }
+    updateClock({ playbackRate: rate }, true);
+    syncMediaPosition();
   }
   function playbackURL(target: Track): string {
     const local = auditionAudio.current;
@@ -347,10 +415,10 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   function startAudition(target: Track, start = 0, takeover = false): void {
     if (!claim(takeover)) { pendingAudition.current = { target, start }; return; }
     pendingAudition.current = null; pendingStart.current = null;
-    if (!auditionRef.current) { finish(); persist(); auditionReturn.current = { position: getPosition() }; }
+    if (!auditionRef.current) { finish(); persist(true); auditionReturn.current = { position: getPosition() }; }
     auditionRef.current = target; setAuditionTrack(target);
     intent.current = { play: true, position: start };
-    setPlayRequested(true); setPosition(start); clearWarm(); cancelRecovery(); setFailure('');
+    setPlayRequested(true); updateClock({ position: start }, true); clearWarm(); cancelRecovery(); setFailure('');
     session.current = { id: identity(), trackId: target.id, seconds: 0, lastPosition: start };
     if (source.current.url === playbackURL(target) && audioRef.current?.src && !audioRef.current.error) {
       initialSeekPending.current = audioRef.current.readyState < 1;
@@ -365,9 +433,9 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     auditionRef.current = undefined; setAuditionTrack(undefined);
     const saved = auditionReturn.current; auditionReturn.current = undefined;
     if (restore && saved) {
-      const original = tracks.find(item => item.id === snapshot.queueIds[snapshot.queueIndex]);
+      const original = trackById.get(snapshot.queueIds[snapshot.queueIndex]);
       setSnapshot(old => ({ ...old, position: saved.position }));
-      setPosition(saved.position); intent.current = { play: false, position: saved.position };
+      updateClock({ position: saved.position }, true); intent.current = { play: false, position: saved.position };
       session.current = { id: identity(), trackId: original?.id || '', seconds: 0, lastPosition: saved.position };
       if (original) prepareSource(original, saved.position, false);
       else { audioRef.current?.removeAttribute('src'); audioRef.current?.load(); }
@@ -382,7 +450,8 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       if (Math.abs(audio.currentTime - start) > 0.2) audio.currentTime = start;
       session.current.lastPosition = start; initialSeekPending.current = false;
     }
-    syncPosition();
+    syncPosition(true);
+    syncMediaPosition();
     setLoading(intent.current.play && audio.readyState < 3);
     if (intent.current.play && audio.readyState >= 3 && audio.paused && claim()) tryPlay();
   });
@@ -394,11 +463,12 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     for (let i = 0; i < audio.buffered.length; i++) {
       if (audio.buffered.start(i) <= audio.currentTime + 0.1 && audio.buffered.end(i) >= audio.currentTime) end = audio.buffered.end(i);
     }
-    setBufferedEnd(end);
+    updateClock({ bufferedEnd: end });
     updatePrefetch();
   });
   const onWaiting = useEffectEvent(() => { if (intent.current.play) setLoading(true); updatePrefetch(); });
-  const onPlaying = useEffectEvent(() => { lastProgress.current = Date.now(); syncPosition(); setLoading(false); setFailure(''); onProgress(); });
+  const onPlaying = useEffectEvent(() => { lastProgress.current = Date.now(); syncPosition(true); syncMediaPosition(); setLoading(false); setFailure(''); onProgress(); });
+  const onRateChange = useEffectEvent(() => { updateClock({ playbackRate: audioRef.current?.playbackRate || 1 }, true); syncMediaPosition(); });
   const onTime = useEffectEvent(() => {
     const audio = audioRef.current;
     if (!audio || initialSeekPending.current) return;
@@ -408,12 +478,9 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       if (audio.currentTime - recoveryPosition.current >= 5) retries.current = 0;
     }
     session.current.lastPosition = audio.currentTime;
-    setPosition(audio.currentTime);
-    if ('mediaSession' in navigator && Number.isFinite(audio.duration) && audio.duration > 0) {
-      try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: audio.playbackRate }); } catch { /* Some browsers expose only partial Media Session support. */ }
-    }
+    updateClock({ position: audio.currentTime });
   });
-  const onPlay = useEffectEvent(() => { if (!intent.current.play) { audioRef.current?.pause(); return; } setPlaying(true); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
+  const onPlay = useEffectEvent(() => { if (!intent.current.play) { audioRef.current?.pause(); return; } setPlaying(true); syncMediaPosition(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
   const onPause = useEffectEvent(() => {
     const audio = audioRef.current;
     // A queued pause event can arrive after playback has already resumed.
@@ -421,8 +488,8 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (intent.current.play && !initialSeekPending.current && !audio?.error && !audio?.ended && retryTimer.current === undefined) {
       intent.current.play = false; setPlayRequested(false); setLoading(false); cancelRecovery();
     }
-    syncPosition(); setPlaying(false); finish(); persist();
-    if (!intent.current.play) releaseLease();
+    syncPosition(true); setPlaying(false); finish(); persist(true); syncMediaPosition();
+    if (!intent.current.play) { releaseLease(); updatePrefetch(true); }
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   });
   const onEnded = useEffectEvent(() => { if (auditionRef.current) { pause(); return; } finish(true); next(true); });
@@ -454,7 +521,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
 
   useEffect(() => {
     audioRef.current = primaryAudio.current;
-    const handlers = { loadedmetadata: onCanPlay, canplay: onCanPlay, seeked: onCanPlay, progress: onProgress, playing: onPlaying, waiting: onWaiting, seeking: onWaiting, timeupdate: onTime, play: onPlay, pause: onPause, ended: onEnded, error: onError };
+    const handlers = { loadedmetadata: onCanPlay, canplay: onCanPlay, seeked: onCanPlay, progress: onProgress, playing: onPlaying, waiting: onWaiting, seeking: onWaiting, timeupdate: onTime, ratechange: onRateChange, play: onPlay, pause: onPause, ended: onEnded, error: onError };
     const cleanups: (() => void)[] = [];
     for (const ref of audioRefs) {
       const audio = ref.current;
@@ -470,7 +537,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !trackId || !track) { pause(); clearWarm(); if (audio) { audio.removeAttribute('src'); audio.load(); } source.current = { trackId: '', url: '', fill: false }; setBufferedEnd(0); updatePrefetch(); return; }
+    if (!audio || !trackId || !track) { pause(); clearWarm(); if (audio) { audio.removeAttribute('src'); audio.load(); } source.current = { trackId: '', url: '', fill: false }; updateClock({ bufferedEnd: 0 }, true); updatePrefetch(true); return; }
     if (source.current.trackId !== trackId) prepareSource(track, intent.current.position, intent.current.play);
     return () => { cancelRecovery(); };
   }, [trackId, !!track]);
@@ -481,9 +548,9 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const mediaPause = useEffectEvent(() => pause());
   const mediaPrevious = useEffectEvent(() => previous());
   const mediaNext = useEffectEvent(() => next());
-  const mediaSeek = useEffectEvent((details: MediaSessionActionDetails) => seek(details.seekTime ?? position));
-  const mediaBack = useEffectEvent((details: MediaSessionActionDetails) => seek(position - (details.seekOffset || 10)));
-  const mediaForward = useEffectEvent((details: MediaSessionActionDetails) => seek(position + (details.seekOffset || 10)));
+  const mediaSeek = useEffectEvent((details: MediaSessionActionDetails) => seek(details.seekTime ?? getPosition()));
+  const mediaBack = useEffectEvent((details: MediaSessionActionDetails) => seek(getPosition() - (details.seekOffset || 10)));
+  const mediaForward = useEffectEvent((details: MediaSessionActionDetails) => seek(getPosition() + (details.seekOffset || 10)));
   const onPlaybackKey = useEffectEvent((event: KeyboardEvent) => {
     if (document.querySelector('.mv-player')) return;
     if (conflict || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -509,7 +576,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
         event.preventDefault();
         if (event.shiftKey) {
           if (!event.repeat) { if (event.key === 'ArrowLeft') previous(); else next(); }
-        } else seek((audioRef.current?.currentTime ?? position) + (event.key === 'ArrowLeft' ? -5 : 5));
+        } else seek(getPosition() + (event.key === 'ArrowLeft' ? -5 : 5));
         break;
       case 'ArrowUp':
       case 'ArrowDown':
@@ -534,7 +601,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     updatePrefetch();
     const lease = readLocal<Lease | null>('lilt.playback-lease', null);
     if (intent.current.play && lease?.tabId === tabId.current) writeLocal('lilt.playback-lease', { ...lease, updatedAt: Date.now() });
-    if (!lease?.playing || lease.tabId === tabId.current) persist();
+    if (!lease?.playing || lease.tabId === tabId.current) persist(false);
     const audio = audioRef.current;
     if (intent.current.play && audio && audio.readyState < 3 && document.visibilityState === 'visible' && Date.now() - lastProgress.current > 45000) retryPlayback();
   });
@@ -547,32 +614,49 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const leave = useEffectEvent(() => { finish(); pause(); });
   const videoClaim = useEffectEvent(() => pause());
   const reconnect = useEffectEvent(() => { if (intent.current.play && audioRef.current && (audioRef.current.error || audioRef.current.readyState < 3)) { retries.current = 0; retryPlayback(true); } });
-  const visible = useEffectEvent(() => { lastProgress.current = Date.now(); syncPosition(); });
+  const visible = useEffectEvent(() => {
+    if (document.visibilityState === 'hidden') { persist(true); return; }
+    lastProgress.current = Date.now();
+    syncPosition(true);
+    syncMediaPosition();
+  });
   useEffect(() => {
-    const workerReady = (event: MessageEvent) => { if (event.data?.type === 'lilt-audio-ready') { cacheReady.current = true; updatePrefetch(); } };
-    const ping = () => navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-ping' });
+    const workerReady = (event: MessageEvent) => { if (event.data?.type === 'lilt-audio-ready') { cacheReady.current = true; updatePrefetch(true); } };
+    const ping = () => { lastWorkerState.current = { key: '', at: 0 }; navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-ping' }); };
     navigator.serviceWorker?.addEventListener('message', workerReady);
     navigator.serviceWorker?.addEventListener('controllerchange', ping);
     ping();
-    const tick = setInterval(heartbeat, 2000);
-    const historyTick = setInterval(historyHeartbeat, 15000);
     window.addEventListener('storage', onStorage);
     window.addEventListener('lilt-video-claim', videoClaim);
     window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', visible);
     window.addEventListener('online', reconnect);
     document.addEventListener('visibilitychange', visible);
-    return () => { cancelRecovery(); clearInterval(tick); clearInterval(historyTick); window.removeEventListener('storage', onStorage); window.removeEventListener('lilt-video-claim', videoClaim); window.removeEventListener('pagehide', leave); window.removeEventListener('pageshow', visible); window.removeEventListener('online', reconnect); document.removeEventListener('visibilitychange', visible); navigator.serviceWorker?.removeEventListener('message', workerReady); navigator.serviceWorker?.removeEventListener('controllerchange', ping); };
+    return () => { cancelRecovery(); window.removeEventListener('storage', onStorage); window.removeEventListener('lilt-video-claim', videoClaim); window.removeEventListener('pagehide', leave); window.removeEventListener('pageshow', visible); window.removeEventListener('online', reconnect); document.removeEventListener('visibilitychange', visible); navigator.serviceWorker?.removeEventListener('message', workerReady); navigator.serviceWorker?.removeEventListener('controllerchange', ping); };
   }, []);
-  useEffect(() => { persist(); }, [snapshot]);
+  useEffect(() => {
+    if (!playRequested) return;
+    const tick = setInterval(heartbeat, 3000);
+    return () => clearInterval(tick);
+  }, [playRequested]);
+  useEffect(() => {
+    if (!playing) return;
+    const historyTick = setInterval(historyHeartbeat, 15000);
+    return () => clearInterval(historyTick);
+  }, [playing]);
+  useEffect(() => {
+    if (!snapshotMounted.current) { snapshotMounted.current = true; return; }
+    persist(true);
+  }, [snapshot]);
   useEffect(() => {
     if (!track || !('mediaSession' in navigator)) return;
     navigator.mediaSession.metadata = new MediaMetadata({ title: track.title, artist: track.artist, album: track.album, artwork: track.coverUrl ? [{ src: new URL(track.coverUrl, location.origin).href }] : [] });
   }, [track?.title, track?.artist, track?.album, track?.coverUrl]);
 
   return {
-    audioRef, audioRefs, lyrics, snapshot, track, trackId, queue, position, playing, loading, playRequested, bufferedEnd, failure,
+    audioRef, audioRefs, lyrics, snapshot, track, trackId, queue, playing, loading, playRequested, failure,
     conflict, setConflict,
+    subscribeClock, getClock, subscribeRevision, getRevision, getPlaybackRate,
     begin, play, pause, seek, getPosition, next, previous, enqueue, reorder, remove, removeTracks, setVolume,
     startAudition, endAudition, setAuditionSource, setAuditionToggle, setPlaybackRate, auditionTrack,
     toggleShuffle: () => setSnapshot(old => {
@@ -580,7 +664,15 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       return { ...old, shuffle: true, queueIds: [old.queueIds[old.queueIndex], ...shuffledIds(old.queueIds.filter((_, index) => index !== old.queueIndex))], queueIndex: 0 };
     }),
     toggleRepeat: () => setSnapshot(old => ({ ...old, repeat: old.repeat === 'off' ? 'all' : old.repeat === 'all' ? 'one' : 'off' })),
-    clear: () => { endAudition(false); pause(); setSnapshot(old => ({ ...old, queueIds: [], queueIndex: 0, trackId: '', position: 0 })); },
+    clear: () => { endAudition(false); pause(); updateClock({ position: 0, bufferedEnd: 0 }, true); setSnapshot(old => ({ ...old, queueIds: [], queueIndex: 0, trackId: '', position: 0 })); },
   };
 }
 export type Player = ReturnType<typeof usePlayer>;
+
+export function usePlaybackClock(player: Player): PlaybackClock {
+  return useSyncExternalStore(player.subscribeClock, player.getClock, player.getClock);
+}
+
+export function useClockRevision(player: Player): number {
+  return useSyncExternalStore(player.subscribeRevision, player.getRevision, player.getRevision);
+}
