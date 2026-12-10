@@ -6,8 +6,6 @@ PartOf=lilt.service
 
 [Service]
 Type=simple
-User=lilt
-Group=lilt
 WorkingDirectory=/opt/lilt
 ExecStartPre=/usr/bin/mkdir -p /opt/lilt/data/analysis/torch-kernels /opt/lilt/data/analysis/cuda
 ExecStart=/opt/lilt/bin/lilt lyrics-worker --data /opt/lilt/data --model-root /opt/lilt/bin/lyrics-model
@@ -23,13 +21,6 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
 KillMode=control-group
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths=/opt/lilt/data
-RestrictAddressFamilies=AF_UNIX
 Nice=10
 CPUWeight=25
 CPUQuota=200%
