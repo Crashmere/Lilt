@@ -30,10 +30,6 @@ function initialState(): PlayerState {
 
 export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const audioRef = useRef<HTMLAudioElement>(null);
-  const primaryAudio = useRef<HTMLAudioElement>(null);
-  const secondaryAudio = useRef<HTMLAudioElement>(null);
-  const audioRefs = [primaryAudio, secondaryAudio] as const;
-  const warm = useRef<{ trackId: string; url: string; audio: HTMLAudioElement } | undefined>(undefined);
   const cacheReady = useRef(false);
   const prefetching = useRef(false);
   const [snapshot, setSnapshot] = useState(initialState);
@@ -101,17 +97,27 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const lyrics = useLyrics(track);
   useLyrics(nextTrack?.id === lyricsNextId ? nextTrack : undefined);
 
-  function clearWarm(): void {
-    const prepared = warm.current;
-    warm.current = undefined; prefetching.current = false;
-    if (prepared) { prepared.audio.removeAttribute('src'); prepared.audio.load(); }
+  function ensureAudioSession(): void {
+    const audioSession = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+    if (audioSession && audioSession.type !== 'playback') {
+      try { audioSession.type = 'playback'; } catch { /* Ignore unsupported audio session changes. */ }
+    }
+  }
+
+  function syncMediaMetadata(target: Track | undefined): void {
+    if (!target || !('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: target.title,
+      artist: target.artist,
+      album: target.album,
+      artwork: target.coverUrl ? [{ src: new URL(target.coverUrl, location.origin).href }] : [],
+    });
   }
 
   const updatePrefetch = useEffectEvent((force = false) => {
     const audio = audioRef.current;
     const worker = navigator.serviceWorker?.controller;
     if (!audio || !worker || !cacheReady.current) return;
-    if (warm.current && (!nextTrack || warm.current.url !== streamURL(nextTrack, true))) clearWarm();
     let end = audio.currentTime;
     for (let i = 0; i < audio.buffered.length; i++) {
       if (audio.buffered.start(i) <= audio.currentTime + 0.1 && audio.buffered.end(i) >= audio.currentTime) end = audio.buffered.end(i);
@@ -121,21 +127,16 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (!intent.current.play || audio.seeking || audio.readyState < 3 || !complete && ahead < PREFETCH_STOP) prefetching.current = false;
     else if (complete || ahead >= PREFETCH_START) prefetching.current = true;
     setLyricsNextId(prefetching.current ? nextTrack?.id || '' : '');
-    if (prefetching.current && !warm.current && nextTrack?.audioVersion && nextTrack.size <= 128 * 1024 * 1024) {
-      const standby = audio === primaryAudio.current ? secondaryAudio.current : primaryAudio.current;
-      if (standby) warm.current = { trackId: nextTrack.id, url: streamURL(nextTrack, true), audio: standby };
-    }
+    const nextUrl = prefetching.current && nextTrack?.audioVersion && nextTrack.size <= 128 * 1024 * 1024
+      ? streamURL(nextTrack, true) : '';
     const seeking = audio.seeking || audio.readyState < 3;
     const lowAhead = !complete && ahead < PREFETCH_STOP;
-    const stateKey = `${source.current.url}|${warm.current?.url || ''}|${prefetching.current ? 1 : 0}|${intent.current.play ? 1 : 0}|${complete ? 1 : 0}|${seeking ? 1 : 0}|${lowAhead ? 1 : 0}`;
+    const stateKey = `${source.current.url}|${nextUrl}|${prefetching.current ? 1 : 0}|${intent.current.play ? 1 : 0}|${complete ? 1 : 0}|${seeking ? 1 : 0}|${lowAhead ? 1 : 0}`;
     const now = Date.now();
     if (force || stateKey !== lastWorkerState.current.key || (intent.current.play && now - lastWorkerState.current.at >= 2500)) {
-      worker.postMessage({ type: 'lilt-audio-state', current: source.current.url, next: warm.current?.url || '', prefetch: prefetching.current, playing: intent.current.play,
+      worker.postMessage({ type: 'lilt-audio-state', current: source.current.url, next: nextUrl, prefetch: prefetching.current, playing: intent.current.play,
         ahead, complete, seeking, rate: track && track.duration > 0 ? track.size / track.duration : 0 });
       lastWorkerState.current = { key: stateKey, at: now };
-    }
-    if (warm.current && !warm.current.audio.getAttribute('src')) {
-      warm.current.audio.preload = 'auto'; warm.current.audio.src = warm.current.url; warm.current.audio.load();
     }
   });
 
@@ -154,11 +155,13 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     intent.current.play = false; setPlayRequested(false);
     cancelRecovery(); audioRef.current?.pause(); releaseLease();
     setLoading(false); setPlaying(false); setFailure(message); notify(message);
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   }
 
   function tryPlay(): void {
     const audio = audioRef.current;
     if (!audio) return;
+    ensureAudioSession();
     const signal = sourceAbort.current.signal;
     void audio.play().catch(error => {
       if (signal.aborted || !intent.current.play || error.name === 'AbortError' || error.name === 'NotSupportedError') return;
@@ -167,35 +170,33 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   }
 
   function prepareSource(nextTrack: Track, start: number, autoplay: boolean, recovering = false): void {
-    let audio = audioRef.current;
+    const audio = audioRef.current;
     if (!audio) return;
     const url = playbackURL(nextTrack);
     if (recovering) navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-reset', url });
-    const prepared = autoplay && start === 0 && warm.current?.url === url && !warm.current.audio.error ? warm.current : undefined;
-    if (prepared) {
-      const previous = audio;
-      audio = prepared.audio; audioRef.current = audio;
-      warm.current = undefined; prefetching.current = false;
-      previous.pause(); previous.removeAttribute('src'); previous.load();
-    } else clearWarm();
+    prefetching.current = false;
     cancelRecovery(!recovering);
     source.current = { trackId: nextTrack.id, url, fill: autoplay };
     if (session.current.trackId !== nextTrack.id) session.current = { id: identity(), trackId: nextTrack.id, seconds: 0, lastPosition: start };
     intent.current = { play: autoplay, position: start };
     setPlayRequested(autoplay); setFailure(''); updateClock({ position: start, bufferedEnd: 0 }, true);
-    initialSeekPending.current = !prepared;
-    if (prepared) { if (audio.currentTime !== 0) audio.currentTime = 0; session.current.lastPosition = 0; }
+    initialSeekPending.current = true;
     lastProgress.current = Date.now(); recoveryPosition.current = start;
     setLoading(true);
     audio.volume = snapshot.volume;
     audio.preload = autoplay ? 'auto' : 'metadata';
+    syncMediaMetadata(nextTrack);
     const worker = navigator.serviceWorker?.controller;
     if (worker) {
       worker.postMessage({ type: 'lilt-audio-state', current: url, next: '', prefetch: false, playing: autoplay, ahead: 0, seeking: autoplay,
         rate: nextTrack.duration > 0 ? nextTrack.size / nextTrack.duration : 0 });
       lastWorkerState.current = { key: `${url}||0|${autoplay ? 1 : 0}|0|${autoplay ? 1 : 0}|1`, at: Date.now() };
     }
-    if (!prepared) { audio.src = url; audio.load(); }
+    const sameSrc = audio.getAttribute('src') === url;
+    audio.src = url;
+    // Reuse the single active audio element without a redundant load() during autoplay track switches
+    // so mobile browsers (especially iOS Safari/PWA) preserve the background audio session when locked.
+    if (recovering || !autoplay || sameSrc) audio.load();
     if (autoplay) tryPlay();
   }
 
@@ -302,7 +303,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     setLoading(audioRef.current.readyState < 3); tryPlay();
   }
   // Source changes can discard the native pause event, so update playback state here.
-  function pause(): void { intent.current.play = false; setPlayRequested(false); setPlaying(false); setLoading(false); cancelRecovery(); audioRef.current?.pause(); releaseLease(); persist(true); updatePrefetch(true); syncMediaPosition(); }
+  function pause(): void { intent.current.play = false; setPlayRequested(false); setPlaying(false); setLoading(false); cancelRecovery(); audioRef.current?.pause(); releaseLease(); persist(true); updatePrefetch(true); syncMediaPosition(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; }
   function seek(value: number): void {
     const audio = audioRef.current;
     if (!audio) return;
@@ -395,7 +396,8 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   function setVolume(volume: number): void { setSnapshot(old => ({ ...old, volume })); if (audioRef.current) audioRef.current.volume = volume; }
 
   function setPlaybackRate(rate: number): void {
-    for (const ref of audioRefs) if (ref.current) { ref.current.playbackRate = rate; ref.current.preservesPitch = true; }
+    const audio = audioRef.current;
+    if (audio) { audio.defaultPlaybackRate = rate; audio.playbackRate = rate; audio.preservesPitch = true; }
     updateClock({ playbackRate: rate }, true);
     syncMediaPosition();
   }
@@ -418,7 +420,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (!auditionRef.current) { finish(); persist(true); auditionReturn.current = { position: getPosition() }; }
     auditionRef.current = target; setAuditionTrack(target);
     intent.current = { play: true, position: start };
-    setPlayRequested(true); updateClock({ position: start }, true); clearWarm(); cancelRecovery(); setFailure('');
+    setPlayRequested(true); updateClock({ position: start }, true); prefetching.current = false; cancelRecovery(); setFailure('');
     session.current = { id: identity(), trackId: target.id, seconds: 0, lastPosition: start };
     if (source.current.url === playbackURL(target) && audioRef.current?.src && !audioRef.current.error) {
       initialSeekPending.current = audioRef.current.readyState < 1;
@@ -479,6 +481,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     }
     session.current.lastPosition = audio.currentTime;
     updateClock({ position: audio.currentTime });
+    if (intent.current.play && cacheReady.current && Date.now() - lastWorkerState.current.at >= 5000) updatePrefetch();
   });
   const onPlay = useEffectEvent(() => { if (!intent.current.play) { audioRef.current?.pause(); return; } setPlaying(true); syncMediaPosition(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
   const onPause = useEffectEvent(() => {
@@ -489,8 +492,10 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       intent.current.play = false; setPlayRequested(false); setLoading(false); cancelRecovery();
     }
     syncPosition(true); setPlaying(false); finish(); persist(true); syncMediaPosition();
-    if (!intent.current.play) { releaseLease(); updatePrefetch(true); }
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+    if (!intent.current.play) {
+      releaseLease(); updatePrefetch(true);
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+    }
   });
   const onEnded = useEffectEvent(() => { if (auditionRef.current) { pause(); return; } finish(true); next(true); });
   const onError = useEffectEvent(() => {
@@ -520,26 +525,18 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   });
 
   useEffect(() => {
-    audioRef.current = primaryAudio.current;
+    const audio = audioRef.current;
+    if (!audio) return;
     const handlers = { loadedmetadata: onCanPlay, canplay: onCanPlay, seeked: onCanPlay, progress: onProgress, playing: onPlaying, waiting: onWaiting, seeking: onWaiting, timeupdate: onTime, ratechange: onRateChange, play: onPlay, pause: onPause, ended: onEnded, error: onError };
-    const cleanups: (() => void)[] = [];
-    for (const ref of audioRefs) {
-      const audio = ref.current;
-      if (!audio) continue;
-      for (const [event, handler] of Object.entries(handlers)) {
-        const activeHandler = () => { if (audio === audioRef.current) handler(); };
-        audio.addEventListener(event, activeHandler);
-        cleanups.push(() => audio.removeEventListener(event, activeHandler));
-      }
-    }
-    return () => { for (const cleanup of cleanups) cleanup(); clearWarm(); };
+    for (const [event, handler] of Object.entries(handlers)) audio.addEventListener(event, handler);
+    return () => { for (const [event, handler] of Object.entries(handlers)) audio.removeEventListener(event, handler); };
   }, []);
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !trackId || !track) { pause(); clearWarm(); if (audio) { audio.removeAttribute('src'); audio.load(); } source.current = { trackId: '', url: '', fill: false }; updateClock({ bufferedEnd: 0 }, true); updatePrefetch(true); return; }
+    if (!audio || !trackId || !track) { pause(); if (audio) { audio.removeAttribute('src'); audio.load(); } source.current = { trackId: '', url: '', fill: false }; updateClock({ bufferedEnd: 0 }, true); updatePrefetch(true); return; }
     if (source.current.trackId !== trackId) prepareSource(track, intent.current.position, intent.current.play);
-    return () => { cancelRecovery(); };
+    return () => { if (source.current.trackId === trackId) cancelRecovery(); };
   }, [trackId, !!track]);
 
   useEffect(() => { updatePrefetch(); }, [nextId, nextTrack?.audioVersion, snapshot.repeat, snapshot.shuffle]);
@@ -619,6 +616,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     lastProgress.current = Date.now();
     syncPosition(true);
     syncMediaPosition();
+    updatePrefetch(true);
   });
   useEffect(() => {
     const workerReady = (event: MessageEvent) => { if (event.data?.type === 'lilt-audio-ready') { cacheReady.current = true; updatePrefetch(true); } };
@@ -649,12 +647,11 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     persist(true);
   }, [snapshot]);
   useEffect(() => {
-    if (!track || !('mediaSession' in navigator)) return;
-    navigator.mediaSession.metadata = new MediaMetadata({ title: track.title, artist: track.artist, album: track.album, artwork: track.coverUrl ? [{ src: new URL(track.coverUrl, location.origin).href }] : [] });
+    syncMediaMetadata(track);
   }, [track?.title, track?.artist, track?.album, track?.coverUrl]);
 
   return {
-    audioRef, audioRefs, lyrics, snapshot, track, trackId, queue, playing, loading, playRequested, failure,
+    audioRef, lyrics, snapshot, track, trackId, queue, playing, loading, playRequested, failure,
     conflict, setConflict,
     subscribeClock, getClock, subscribeRevision, getRevision, getPlaybackRate,
     begin, play, pause, seek, getPosition, next, previous, enqueue, reorder, remove, removeTracks, setVolume,

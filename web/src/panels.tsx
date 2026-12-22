@@ -66,8 +66,7 @@ export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collection
   }
 
   return <footer className={`player-bar ${!player.track ? 'player-empty' : ''}`}>
-    <audio ref={player.audioRefs[0]} preload="metadata" />
-    <audio ref={player.audioRefs[1]} preload="metadata" />
+    <audio ref={player.audioRef} preload="metadata" />
     <div className="transport">
       <button className={`icon-button mode-button shuffle-button ${player.snapshot.shuffle ? 'active' : ''}`} aria-label="随机播放" aria-pressed={player.snapshot.shuffle} onClick={player.toggleShuffle}><PlayerGlyph name="shuffle" /></button>
       <button className="icon-button skip-button previous-button" aria-label="上一首" onClick={player.previous} disabled={!player.track}><PlayerGlyph name="previous" /></button>

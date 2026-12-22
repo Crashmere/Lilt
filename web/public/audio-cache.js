@@ -6,10 +6,13 @@ const AUDIO_CHUNK = 2 * 1024 * 1024;
 const AUDIO_NEXT_CHUNK = 512 * 1024;
 const AUDIO_NEXT_RATE = 128 * 1024;
 const AUDIO_NEXT_FULL_RATE = 256 * 1024;
+const AUDIO_CLIENT_TTL = 90000;
 const audioEntries = new Map();
 const audioClients = new Map();
 const audioEditors = new Map();
 const audioChecks = new Map();
+const audioPrefetchDone = new Map();
+const audioPrefetchBackoff = new Map();
 let audioStorage = Promise.resolve();
 let audioNetwork = Promise.resolve();
 let audioPumping;
@@ -34,12 +37,26 @@ function audioWake(entry) {
   entry.waiters.clear();
 }
 
+function audioMarkPrefetchDone(url) {
+  if (audioPrefetchDone.size >= 64) audioPrefetchDone.clear();
+  audioPrefetchDone.set(url, true);
+}
+
+function audioRecordPrefetchFailure(url, terminal = false) {
+  if (audioPrefetchBackoff.size >= 64 && !audioPrefetchBackoff.has(url)) audioPrefetchBackoff.clear();
+  const prev = audioPrefetchBackoff.get(url) || { failures: 0, retryAt: 0, terminal: false };
+  prev.failures++;
+  prev.terminal = prev.terminal || terminal;
+  prev.retryAt = Date.now() + 1000 * 2 ** Math.min(3, prev.failures - 1);
+  audioPrefetchBackoff.set(url, prev);
+}
+
 function audioStates() {
-  return [...audioClients.values()].filter(state => Date.now() - state.at <= 15000);
+  return [...audioClients.values()].filter(state => Date.now() - state.at <= AUDIO_CLIENT_TTL);
 }
 
 function audioEditorStates() {
-  return [...audioEditors.values()].filter(state => Date.now() - state.at <= 15000);
+  return [...audioEditors.values()].filter(state => Date.now() - state.at <= AUDIO_CLIENT_TTL);
 }
 
 function audioRequested(url) {
@@ -94,29 +111,115 @@ function audioMissing(entry, offset) {
 function audioPlan(entry) {
   if (entry.loading || entry.initializing || entry.complete || entry.error || entry.discarded) return;
   const states = audioStates();
+  const paused = states.some(state => state.current === entry.url && !state.playing);
   const current = states.filter(state => state.current === entry.url && state.playing);
   const next = states.filter(state => state.next === entry.url && state.prefetch && state.playing);
   const editor = audioEditorStates().some(state => state.url === entry.url);
-  if (!current.length && !next.length && !editor) return;
-  const urgent = current.some(state => state.seeking || state.ahead < 12);
-  if (!urgent && audioForeground > 0) return;
-  let start = audioMissing(entry, 0);
+  let consumerStart;
   for (const consumer of [...entry.consumers].reverse()) {
     if (consumer.offset <= consumer.end && audioMissing(entry, consumer.offset) === consumer.offset) {
-      start = consumer.offset;
+      consumerStart = consumer.offset;
       break;
     }
   }
+  const activeConsumer = !paused && consumerStart !== undefined;
+  if (!current.length && !next.length && !editor && !activeConsumer) return;
+  const urgent = current.some(state => state.seeking || state.ahead < 12) || (activeConsumer && !current.length && !next.length && !editor);
+  if (!urgent && audioForeground > 0) return;
+  const start = consumerStart !== undefined ? consumerStart : audioMissing(entry, 0);
   if (start >= entry.size) return;
-  const rate = Math.max(16 * 1024, ...current.map(state => state.rate || entry.rate));
+  const rate = Math.max(16 * 1024, ...current.map(state => state.rate || entry.rate), entry.rate || 0);
   const fullNext = next.some(state => state.complete);
   const nextLimit = Math.min(entry.size, Math.max(AUDIO_NEXT_CHUNK, Math.ceil(entry.rate * 12) + 128 * 1024));
-  if (!current.length && !editor && !fullNext && entry.received >= nextLimit) return;
+  if (!current.length && !editor && !activeConsumer && !fullNext && entry.received >= nextLimit) return;
   const due = Math.max(entry.retryAt, urgent || editor ? 0 : Math.max(entry.paceAt, audioPageUntil));
-  const length = current.length || editor || fullNext ? AUDIO_CHUNK : Math.min(AUDIO_NEXT_CHUNK, nextLimit - entry.received);
+  const pacedChunk = Math.min(AUDIO_CHUNK, Math.max(AUDIO_NEXT_CHUNK, Math.ceil(rate * 15)));
+  const length = urgent || editor || fullNext ? AUDIO_CHUNK : current.length ? pacedChunk : Math.min(AUDIO_NEXT_CHUNK, nextLimit - entry.received);
   const { part } = audioPart(entry, start);
   return { entry, start, end: Math.min(entry.size - 1, start + length - 1, part ? part.start - 1 : entry.size - 1),
     due, priority: urgent ? 0 : current.length || editor ? 1 : 2, rate: urgent || editor ? 0 : current.length ? rate * 1.25 : fullNext ? AUDIO_NEXT_FULL_RATE : AUDIO_NEXT_RATE };
+}
+
+function audioPrefetchCandidate() {
+  if (audioForeground > 0) return;
+  for (const state of audioStates()) {
+    if (!state.playing || !state.prefetch || !state.next) continue;
+    const url = state.next;
+    if (audioEntries.has(url) || audioPrefetchDone.has(url)) continue;
+    const backoff = audioPrefetchBackoff.get(url);
+    if (backoff && (backoff.terminal || backoff.failures > 3)) continue;
+    return { url, due: Math.max(backoff?.retryAt || 0, audioPageUntil), priority: 2, prefetchInit: true, at: Number.MAX_SAFE_INTEGER };
+  }
+}
+
+async function audioPrefetchInit(url) {
+  if (audioEntries.has(url) || audioPrefetchDone.has(url)) return;
+  const saved = await caches.open(AUDIO_CACHE).then(cache => cache.match(url)).catch(() => undefined);
+  if (saved) { audioMarkPrefetchDone(url); return; }
+  if (!audioRequested(url) || audioEntries.has(url)) return;
+  let resolveEntry;
+  const ready = new Promise(yes => { resolveEntry = yes; });
+  const pending = { url, loading: ready, at: Date.now() };
+  audioEntries.set(url, pending);
+  let resolved = false;
+  const finishLoading = result => { if (!resolved) { resolved = true; resolveEntry(result); } };
+  await audioWithNetwork(async () => {
+    if (audioEntries.get(url) !== pending || !audioRequested(url)) {
+      if (audioEntries.get(url) === pending) audioEntries.delete(url);
+      finishLoading({});
+      return;
+    }
+    const started = Date.now();
+    const abort = new AbortController();
+    const activeMarker = { url, initializing: true, abort };
+    audioActive = activeMarker;
+    try {
+      const response = await fetch(url, {
+        credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45000)]),
+        headers: { Range: `bytes=0-${AUDIO_NEXT_CHUNK - 1}` },
+      });
+      if (!response.ok) {
+        audioRecordPrefetchFailure(url, response.status === 401 || response.status === 404);
+        if (audioEntries.get(url) === pending) audioEntries.delete(url);
+        finishLoading({});
+        return;
+      }
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
+      const size = Number(match?.[3]);
+      const etag = response.headers.get('ETag');
+      const retainable = size > 0 && size <= AUDIO_FILE_LIMIT && audioRetain(size);
+      if (response.status !== 206 || !match || Number(match[1]) !== 0 || !retainable || etag !== `"${new URL(url).searchParams.get('v')}-original"`) {
+        await response.body?.cancel();
+        if (size > AUDIO_FILE_LIMIT) audioMarkPrefetchDone(url);
+        else audioRecordPrefetchFailure(url, size > 0 && size <= AUDIO_FILE_LIMIT ? retainable : true);
+        if (audioEntries.get(url) === pending) audioEntries.delete(url);
+        finishLoading({});
+        return;
+      }
+      const rate = Number(response.headers.get('X-Lilt-Bitrate')) / 8 || 192 * 1024;
+      const end = Math.min(size - 1, AUDIO_NEXT_CHUNK - 1);
+      const entry = {
+        url, size, etag, rate, received: 0, complete: false, initializing: true, abort,
+        headers: response.headers, parts: [], consumers: new Set(), waiters: new Set(),
+        at: Date.now(), failures: 0, retryAt: 0, paceAt: started + (end + 1) / AUDIO_NEXT_RATE * 1000,
+      };
+      audioActive = entry;
+      audioEntries.set(url, entry);
+      audioPrefetchBackoff.delete(url);
+      finishLoading({ entry });
+      if (!audioRequested(url)) abort.abort();
+      try { await audioRead(entry, response, 0, end); }
+      catch (error) { if (!abort.signal.aborted) { if (error.terminal) entry.error = error; entry.failures = 1; entry.retryAt = Date.now() + 1000; } }
+      finally { entry.initializing = false; entry.abort = undefined; audioActive = undefined; audioWake(entry); }
+    } catch {
+      if (!abort.signal.aborted) audioRecordPrefetchFailure(url);
+      if (audioEntries.get(url) === pending) audioEntries.delete(url);
+      finishLoading({});
+    } finally {
+      if (audioActive === activeMarker) audioActive = undefined;
+    }
+  });
 }
 
 function audioWithNetwork(task) {
@@ -162,9 +265,11 @@ async function audioPumpLoop() {
   while (true) {
     audioPumpDirty = false;
     const plans = [...audioEntries.values()].map(audioPlan).filter(Boolean);
+    const prefetchInit = audioPrefetchCandidate();
+    if (prefetchInit) plans.push(prefetchInit);
     if (!plans.length) return;
     const now = Date.now();
-    const ready = plans.filter(plan => plan.due <= now).sort((a, b) => a.priority - b.priority || a.entry.at - b.entry.at);
+    const ready = plans.filter(plan => plan.due <= now).sort((a, b) => a.priority - b.priority || (a.entry ? a.entry.at : a.at) - (b.entry ? b.entry.at : b.at));
     if (!ready.length) {
       const delay = Math.max(1, Math.min(...plans.map(plan => plan.due)) - now);
       await new Promise(resolve => {
@@ -174,6 +279,7 @@ async function audioPumpLoop() {
       continue;
     }
     const plan = ready[0];
+    if (plan.prefetchInit) { await audioPrefetchInit(plan.url); continue; }
     const entry = plan.entry;
     await audioWithNetwork(async () => {
       const activePlan = audioPlan(entry);
@@ -262,12 +368,15 @@ function audioPersist(entry) {
     }
     let total = entry.size, count = 1;
     for (const record of records.sort((a, b) => b.at - a.at)) {
-      if (new URL(record.key.url).pathname === new URL(entry.url).pathname || total + record.size > AUDIO_CACHE_LIMIT || count >= AUDIO_CACHE_COUNT) await cache.delete(record.key);
-      else { total += record.size; count++; }
+      if (new URL(record.key.url).pathname === new URL(entry.url).pathname || total + record.size > AUDIO_CACHE_LIMIT || count >= AUDIO_CACHE_COUNT) {
+        audioPrefetchDone.delete(record.key.url);
+        await cache.delete(record.key);
+      } else { total += record.size; count++; }
     }
     const response = audioResponse(entry, { start: 0, end: entry.size - 1, partial: false });
     response.headers.set('X-Lilt-Cached-At', String(Date.now()));
     await cache.put(entry.url, response);
+    audioMarkPrefetchDone(entry.url);
   });
   return audioStorage.catch(() => undefined);
 }
@@ -298,6 +407,7 @@ async function audioLoad(request, url) {
       const blob = await saved.blob();
       return { entry: { url, size: blob.size, received: blob.size, complete: true, headers: check.headers, blob, consumers: new Set(), waiters: new Set(), at: Date.now() } };
     }
+    audioPrefetchDone.delete(url);
     await caches.open(AUDIO_CACHE).then(cache => cache.delete(url)).catch(() => undefined);
   }
   if (!audioRequested(url)) return { response: await fetch(request) };
@@ -345,6 +455,7 @@ async function audioFetch(event, url) {
     if (check.headers.get('ETag') !== entry.headers.get('ETag') || Number(check.headers.get('Content-Length')) !== entry.size) {
       entry.discarded = true; entry.abort?.abort(); audioWake(entry); audioEntries.delete(url); return fetch(request);
     }
+    if (entry.error && !entry.complete) { entry.error = undefined; entry.failures = 0; entry.retryAt = 0; }
   } else {
     const loading = audioLoad(request, url);
     const pending = { url, loading, at: Date.now() };
@@ -368,18 +479,21 @@ self.addEventListener('message', event => {
   const data = event.data;
   if (data?.type === 'lilt-audio-ping') { event.source?.postMessage({ type: 'lilt-audio-ready' }); return; }
   if (data?.type === 'lilt-audio-reset') {
-    const entry = audioEntries.get(audioURL(data.url));
-    if (entry && !entry.loading && !entry.complete) { entry.error = undefined; entry.failures = 0; audioWake(entry); }
+    const resetUrl = audioURL(data.url);
+    audioPrefetchDone.delete(resetUrl);
+    audioPrefetchBackoff.delete(resetUrl);
+    const entry = audioEntries.get(resetUrl);
+    if (entry && !entry.loading && !entry.complete) { entry.error = undefined; entry.failures = 0; entry.retryAt = 0; audioWake(entry); }
   } else if (data?.type === 'lilt-audio-editor' && event.source?.id) {
     const url = audioURL(data.url);
     if (url) audioEditors.set(event.source.id, { url, at: Date.now() });
     else audioEditors.delete(event.source.id);
-    for (const [id, state] of audioEditors) if (Date.now() - state.at > 15000) audioEditors.delete(id);
+    for (const [id, state] of audioEditors) if (Date.now() - state.at > AUDIO_CLIENT_TTL) audioEditors.delete(id);
     event.ports[0]?.postMessage({ ready: true });
   } else if (data?.type === 'lilt-audio-state' && event.source?.id) {
     audioClients.set(event.source.id, { current: audioURL(data.current), next: audioURL(data.next), prefetch: !!data.prefetch,
       playing: !!data.playing, ahead: Math.max(0, Number(data.ahead) || 0), rate: Math.max(0, Number(data.rate) || 0), complete: !!data.complete, seeking: !!data.seeking, at: Date.now() });
-    for (const [id, state] of audioClients) if (Date.now() - state.at > 15000) audioClients.delete(id);
+    for (const [id, state] of audioClients) if (Date.now() - state.at > AUDIO_CLIENT_TTL) audioClients.delete(id);
   } else return;
   if (audioActive) {
     const plan = audioActive.initializing ? audioRequested(audioActive.url) : audioPlan(audioActive);
