@@ -3,11 +3,12 @@ import { ArrowLeft, BarChart3, ChevronRight, Clock3, Disc3, Download, Heart, Hou
 import { ApiError, json, messageOf, readLibrary, request, trackURL, API } from './api';
 import { AlbumCards, Artwork, Empty, Modal, Pill, PlaylistCards, TrackPlaylists, TrackTable, type BulkTrackAction } from './components';
 import { ArtistBrowser } from './artists';
+import { HomeView } from './home';
 import { HistoryView, StatsView } from './insights';
 import { LibraryFilterModal } from './library-filter-modal';
 import { activeFilterColumns, EMPTY_FILTERS, matchesFilters, type LibraryFilters } from './library-filters';
 import { BulkEditor, LyricsPanel, PlayerBar, PlaylistEditor, QueuePanel, TrackEditor, UploadModal } from './panels';
-import { usePlaybackClock, usePlayer, type Player } from './player';
+import { usePlayer } from './player';
 import { LyricsWorkbench } from './lyrics-workbench';
 import { writeInstrumentalLyrics } from './instrumental-lyrics';
 import { TrackSyncModal, type TrackPair } from './track-sync-modal';
@@ -33,12 +34,6 @@ const navigation = [
 function currentView(): View {
   const [kind, id] = location.hash.slice(1).split('/');
   return [...navigation.map(item => item.kind), 'album', 'artist', 'playlist'].includes(kind) ? { kind: kind as View['kind'], id: id ? decodeURIComponent(id) : undefined } : { kind: 'home' };
-}
-
-function ResumeCard({ track, player }: { track: Track; player: Player }) {
-  const { position } = usePlaybackClock(player);
-  if (player.playRequested || position <= 2) return null;
-  return <section className="resume-card"><Artwork url={track.coverUrl} /><div><span className="eyebrow">继续上次播放</span><h3>{track.title}</h3><p>{track.artist} · {duration(position)}</p></div><button className="round-play" aria-label="继续上次播放" onClick={() => player.play()}><Play size={22} fill="currentColor" /></button></section>;
 }
 
 export default function App() {
@@ -305,7 +300,7 @@ export default function App() {
   const libraryFilterColumns = useMemo(() => activeFilterColumns(libraryFilters), [libraryFilters]);
   const activeFilterCount = libraryFilterColumns.length;
   const visibleTracks = useMemo(() => {
-    if (!isTrackView && !(view.kind === 'home' && !library.albums.length)) return [];
+    if (!isTrackView) return [];
     let list = view.kind === 'favorites'
       ? library.tracks.filter(item => item.favorite)
       : view.kind === 'album'
@@ -318,10 +313,10 @@ export default function App() {
       list = [...list].sort((a, b) => sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN') : sort === 'artist' ? a.artist.localeCompare(b.artist, 'zh-CN') : sort === 'album' ? a.album.localeCompare(b.album, 'zh-CN') : sort === 'played' ? b.playCount - a.playCount : sort === 'duration' ? b.duration - a.duration : (trackAddedAt.get(b.id) || 0) - (trackAddedAt.get(a.id) || 0));
     }
     return list;
-  }, [isTrackView, view.kind, library.albums.length, library.tracks, album, playlist, trackMap, deferredQuery, libraryFilters, playlistMemberships, tag, sort, trackAddedAt]);
-  const table = (tracks: Track[], compact = false, onReorder?: Reorder, albumTracks = false, options?: { hideArtist?: string; hideAlbum?: boolean; excludePlaylistId?: string }) => {
+  }, [isTrackView, view.kind, library.tracks, album, playlist, trackMap, deferredQuery, libraryFilters, playlistMemberships, tag, sort, trackAddedAt]);
+  const table = (tracks: Track[], compact = false, onReorder?: Reorder, albumTracks = false, options?: { hideArtist?: string; hideAlbum?: boolean; excludePlaylistId?: string; key?: string }) => {
     if (!tracks.length && view.kind === 'library' && activeFilterCount) return <Empty title="没有匹配的曲目"><button className="button secondary" onClick={() => setFiltersOpen(true)}><SlidersHorizontal size={16} />调整筛选</button></Empty>;
-    return <TrackTable key={`${view.kind}-${view.id || ''}`} tracks={tracks} player={player} favorite={track => { void favorite(track); }} edit={track => { void openEditor(track); }} actions={setTrackActions} playlistMemberships={playlistMemberships} showPlaylists={setPlaylistTrack} addToPlaylist={setAddPlaylistIds} bulkEdit={setBulkEditing} sync={setSyncing} selectionAction={bulkTrackAction} removeFromPlaylist={removePlaylistTracks} collectionNavigation={collectionNavigation} filterColumns={view.kind === 'library' ? libraryFilterColumns : undefined} compact={compact} albumTracks={albumTracks} hideArtist={options?.hideArtist} hideAlbum={options?.hideAlbum} excludePlaylistId={options?.excludePlaylistId} onReorder={onReorder} empty={deferredQuery || tag ? '没有匹配的曲目' : '没有曲目'} />;
+    return <TrackTable key={options?.key || `${view.kind}-${view.id || ''}`} tracks={tracks} player={player} favorite={track => { void favorite(track); }} edit={track => { void openEditor(track); }} actions={setTrackActions} playlistMemberships={playlistMemberships} showPlaylists={setPlaylistTrack} addToPlaylist={setAddPlaylistIds} bulkEdit={setBulkEditing} sync={setSyncing} selectionAction={bulkTrackAction} removeFromPlaylist={removePlaylistTracks} collectionNavigation={collectionNavigation} filterColumns={view.kind === 'library' ? libraryFilterColumns : undefined} compact={compact} albumTracks={albumTracks} hideArtist={options?.hideArtist} hideAlbum={options?.hideAlbum} excludePlaylistId={options?.excludePlaylistId} onReorder={onReorder} empty={deferredQuery || tag ? '没有匹配的曲目' : '没有曲目'} />;
   };
   const openedAlbum = (item: Album) => navigate({ kind: 'album', id: item.id });
   const openedArtist = (item: Artist) => navigate({ kind: 'artist', id: item.id });
@@ -330,8 +325,6 @@ export default function App() {
     if (view.kind !== 'home' && view.kind !== 'albums') return new Map<string, number>();
     return new Map(library.albums.map(item => [item.id, item.trackIds.reduce((latest, id) => Math.max(latest, trackAddedAt.get(id) || 0), 0)]));
   }, [view.kind, library.albums, trackAddedAt]);
-  const recentAlbums = useMemo(() => view.kind !== 'home' ? [] : [...library.albums].sort((a, b) => (albumLatest.get(b.id) || 0) - (albumLatest.get(a.id) || 0)).slice(0, 8), [view.kind, library.albums, albumLatest]);
-  const recentTracks = useMemo(() => view.kind !== 'home' ? [] : [...library.tracks].sort((a, b) => (trackAddedAt.get(b.id) || 0) - (trackAddedAt.get(a.id) || 0)).slice(0, 8), [view.kind, library.tracks, trackAddedAt]);
   const queryAlbums = useMemo(() => {
     if (view.kind !== 'albums') return [];
     return deferredQuery ? library.albums.filter(item => item.trackIds.some(id => { const track = trackMap.get(id); return track && matches(track, deferredQuery); })) : library.albums;
@@ -342,12 +335,6 @@ export default function App() {
     if (view.kind !== 'albums') return [];
     return queryAlbums.filter(item => albumScope === 'all' || (albumScope === 'multi') === (item.trackCount > 1)).sort((a, b) => albumSort === 'year' ? b.year - a.year : albumSort === 'tracks' ? b.trackCount - a.trackCount : albumSort === 'title' ? a.title.localeCompare(b.title, 'zh-CN') : albumSort === 'artist' ? a.artist.localeCompare(b.artist, 'zh-CN') : (albumLatest.get(b.id) || 0) - (albumLatest.get(a.id) || 0));
   }, [view.kind, queryAlbums, albumScope, albumSort, albumLatest]);
-  const unplayed = useMemo(() => view.kind !== 'home' ? [] : library.tracks.filter(item => !item.playCount && !item.playedSeconds), [view.kind, library.tracks]);
-  const unheard = useMemo(() => {
-    if (view.kind !== 'home') return [];
-    const cutoff = Date.now() - 30 * 86400000;
-    return library.tracks.filter(item => (item.playedSeconds > 0 || item.playCount > 0) && !!item.lastPlayedAt && (Date.parse(item.lastPlayedAt) || 0) < cutoff);
-  }, [view.kind, library.tracks]);
 
   return <div className={`app-shell ${panel ? 'panel-open' : ''}`}>
     {sidebar && <div className="sidebar-scrim" onClick={() => setSidebar(false)} />}
@@ -363,12 +350,20 @@ export default function App() {
       {error && <div className={`status-banner ${online ? 'warning' : ''}`}><WifiOff size={16} /><span>{error}</span><button onClick={() => { void refresh(); }} disabled={loading}>重试</button></div>}
       {!loaded && loading ? <div className="loading-state"><LoaderCircle size={28} className="spin" /><span>正在载入音乐库</span></div> : !loaded ? <Empty title="音乐库暂时无法载入"><button className="button secondary" onClick={() => { void refresh(); }}>重试</button></Empty> : <div className={`page-content ${isArtistView ? 'artist-page' : ''}`} key={isArtistView ? 'artists' : `${view.kind}-${view.id || ''}`}>
       {!isArtistView && !['album', 'playlist'].includes(view.kind) && <div className="page-heading"><div><h1>{view.kind === 'home' ? '音乐' : pageName}</h1>{view.kind === 'library' && <p>{activeFilterCount || deferredQuery ? `${visibleTracks.length} / ${library.tracks.length}` : library.tracks.length} 首 · {longDuration(library.stats.totalDuration)}</p>}{view.kind === 'favorites' && <p>{library.stats.favoriteTracks} 首</p>}{view.kind === 'albums' && <p>{visibleAlbums.length !== library.albums.length ? `${visibleAlbums.length} / ${library.albums.length}` : library.albums.length} 张专辑</p>}{view.kind === 'playlists' && <p>{library.playlists.length} 个歌单</p>}{view.kind === 'mvs' && <p>{(library.mvs || []).length} 个 MV</p>}</div><div className="heading-actions">{(view.kind === 'library' || view.kind === 'favorites') && library.tags.length === 0 && <select className="heading-sort" aria-label="曲目排序" value={sort} onChange={event => setSort(event.target.value)}><option value="added">最近加入</option><option value="title">曲名</option><option value="artist">艺术家</option><option value="album">专辑</option><option value="played">播放次数</option><option value="duration">时长</option></select>}{view.kind === 'library' && <button className={`button secondary library-filter-trigger ${activeFilterCount ? 'active' : ''}`} aria-haspopup="dialog" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(true)}><SlidersHorizontal size={16} /><span>筛选</span>{activeFilterCount > 0 && <small>{activeFilterCount}</small>}</button>}{isTrackView && visibleTracks.length > 0 && <button className="button primary" onClick={() => playTracks(visibleTracks)}><Play size={17} fill="currentColor" />播放</button>}{view.kind === 'playlists' && <button className="button primary" onClick={() => setPlaylistEditor({})}><Plus size={17} />新建歌单</button>}{view.kind === 'stats' && <a className="button secondary" href={`${API}/export`}><Download size={16} />导出收藏数据</a>}<button className="icon-button" aria-label="刷新音乐库" onClick={() => { void refresh(); }} disabled={loading}><RefreshCw size={18} className={loading ? 'spin' : ''} /></button></div></div>}
-      {view.kind === 'home' && (library.tracks.length === 0 ? <Empty title="还没有音乐"><button className="button primary" onClick={openUpload}><Upload size={17} />上传音乐</button></Empty> : <>
-        {player.track && !player.playRequested && <ResumeCard track={player.track} player={player} />}
-        <section className="home-section"><div className="section-heading"><h2>最近加入</h2><button className="text-button" onClick={() => navigate({ kind: 'albums' })}>全部专辑<ChevronRight size={15} /></button></div>{recentAlbums.length ? <AlbumCards albums={recentAlbums} onOpen={openedAlbum} onPlay={playTracks} /> : table(visibleTracks.slice(0, 6), true)}</section>
-        <div className="discovery-grid"><button className="discovery-card favorites-discovery" disabled={!library.stats.favoriteTracks} onClick={() => playTracks(library.tracks.filter(item => item.favorite))}><Heart size={31} strokeWidth={1.3} /><div><h3>收藏常听</h3><p>{library.stats.favoriteTracks} 首收藏</p></div><Play size={19} fill="currentColor" /></button><button className="discovery-card" disabled={!unplayed.length} onClick={() => playTracks(unplayed)}><Disc3 size={31} strokeWidth={1.3} /><div><h3>尚未播放</h3><p>{unplayed.length} 首待听</p></div><Play size={19} fill="currentColor" /></button><button className="discovery-card" disabled={!unheard.length} onClick={() => playTracks(unheard)}><Clock3 size={31} strokeWidth={1.3} /><div><h3>久未重听</h3><p>超过 30 天未听 · {unheard.length} 首</p></div><Play size={19} fill="currentColor" /></button></div>
-        <section className="home-section"><div className="section-heading"><h2>最近曲目</h2><button className="text-button" onClick={() => navigate({ kind: 'library' })}>音乐库<ChevronRight size={15} /></button></div>{table(recentTracks, true)}</section>
-      </>)}
+      {view.kind === 'home' && <HomeView
+        library={library}
+        trackMap={trackMap}
+        trackAddedAt={trackAddedAt}
+        albumLatest={albumLatest}
+        player={player}
+        onNavigate={navigate}
+        onOpenAlbum={openedAlbum}
+        onOpenArtist={openedArtist}
+        onOpenPlaylist={item => navigate({ kind: 'playlist', id: item.id })}
+        onPlay={playTracks}
+        onUpload={openUpload}
+        renderTracks={(tracks, key) => table(tracks, true, undefined, false, { key })}
+      />}
       {view.kind === 'albums' && (library.albums.length ? <>
         <div className="library-tools"><div className="tag-filters">{([['all', `全部 (${queryAlbums.length})`], ['multi', `完整专辑 (${multiAlbumCount})`], ['single', `单曲 (${singleAlbumCount})`]] as const).map(([key, label]) => <Pill key={key} active={albumScope === key} onClick={() => setAlbumScope(key)}>{label}</Pill>)}</div>
           <select aria-label="专辑排序" value={albumSort} onChange={event => setAlbumSort(event.target.value as typeof albumSort)}><option value="added">最近加入</option><option value="year">发行年份</option><option value="tracks">曲目数</option><option value="title">专辑名称</option><option value="artist">艺术家</option></select></div>

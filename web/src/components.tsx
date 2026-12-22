@@ -62,10 +62,10 @@ export function Empty({ title, text, children }: { title: string; text?: string;
   return <div className="empty-state"><div className="empty-symbol"><Music2 size={32} strokeWidth={1.25} /></div><h3>{title}</h3>{text && <p>{text}</p>}{children}</div>;
 }
 
-export function AlbumCards({ albums, onOpen, onPlay }: { albums: Album[]; onOpen: (album: Album) => void; onPlay: (ids: string[]) => void }) {
+export function AlbumCards({ albums, onOpen, onPlay, meta }: { albums: Album[]; onOpen: (album: Album) => void; onPlay: (ids: string[]) => void; meta?: (album: Album) => ReactNode }) {
   return <div className="album-grid">{albums.map(album => <article className="album-card" key={album.id}>
     <div className="album-art"><button className="art-open" onClick={() => onOpen(album)} aria-label={`查看专辑 ${album.title}`}><Artwork url={album.coverUrl} title={album.title} size={480} /></button><button className="art-play" onClick={() => onPlay(album.trackIds)} aria-label={`播放专辑 ${album.title}`}><Play size={21} fill="currentColor" /></button></div>
-    <button className="album-title" onClick={() => onOpen(album)}>{album.title || '未命名专辑'}</button><p>{album.artist || '未知艺术家'}</p><span>{album.year ? `${album.year} · ` : ''}{album.trackCount} 首</span>
+    <button className="album-title" onClick={() => onOpen(album)}>{album.title || '未命名专辑'}</button><p>{album.artist || '未知艺术家'}</p><span>{meta ? meta(album) : <>{album.year ? `${album.year} · ` : ''}{album.trackCount} 首</>}</span>
   </article>)}</div>;
 }
 
