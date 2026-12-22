@@ -832,3 +832,37 @@
 @media(max-width:640px){
   .home-playlist-grid{grid-template-columns:1fr}
 }
+
+.section-actions{display:inline-flex;align-items:center;gap:14px;flex:none}
+.album-rare-meta{color:#6d7a5b;font-weight:500}
+.home-rediscover-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
+.home-rediscover-card{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:10px;background:#fcfaf6;padding:8px 10px 8px 8px;min-width:0;transition:background .14s,border-color .14s}
+.home-rediscover-card:hover{background:#f5f2e9;border-color:#d7d3c6}
+.home-rediscover-card.current{background:#f2ece2;border-color:#d9c4b4}
+.home-rediscover-open{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;text-align:left}
+.home-rediscover-art{position:relative;width:46px;flex:none}
+.home-rediscover-art>.artwork{width:46px;border-radius:6px;box-shadow:0 3px 8px #3133260b}
+.home-rediscover-play{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:#2429227a;color:#fff;opacity:0;transition:opacity .14s}
+.home-rediscover-card:hover .home-rediscover-play,.home-rediscover-card.current .home-rediscover-play{opacity:1}
+.home-rediscover-meta{min-width:0;flex:1}
+.home-rediscover-meta>strong{display:block;font-size:13px;font-weight:600;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.home-rediscover-card.current .home-rediscover-meta>strong{color:var(--accent)}
+.home-rediscover-meta>p{font-size:11px;color:#8a8d81;line-height:1.45;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.home-rediscover-tag{flex:none;font-size:10px;line-height:1;padding:5px 8px;border-radius:999px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.home-rediscover-tag.tone-fav{background:#f2dfd4;color:#a05334}
+.home-rediscover-tag.tone-playlist{background:#e6ebd9;color:#526541}
+.home-rediscover-tag.tone-stale{background:#efe5cf;color:#886631}
+.home-rediscover-tag.tone-low{background:#ebe9df;color:#6c7063}
+.home-rediscover-tag.tone-fresh{background:#eceae2;color:#787c70}
+.home-rediscover-card>.icon-button{width:29px;height:29px;color:#93968a}
+@media(max-width:900px){
+  .home-rediscover-grid{grid-template-columns:1fr;gap:8px}
+}
+@media(max-width:740px){
+  .section-actions{gap:10px}
+  .home-rediscover-card{padding:8px 8px 8px 8px;gap:8px}
+  .home-rediscover-art,.home-rediscover-art>.artwork{width:42px}
+  .home-rediscover-meta>strong{font-size:12px}
+  .home-rediscover-meta>p{font-size:10px}
+  .home-rediscover-tag{font-size:9px;padding:4px 7px}
+}

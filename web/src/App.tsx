@@ -361,6 +361,7 @@ export default function App() {
         onOpenArtist={openedArtist}
         onOpenPlaylist={item => navigate({ kind: 'playlist', id: item.id })}
         onPlay={playTracks}
+        onFavorite={track => { void favorite(track); }}
         onUpload={openUpload}
         renderTracks={(tracks, key) => table(tracks, true, undefined, false, { key })}
       />}
