@@ -57,7 +57,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const retries = useRef(0);
   const lastProgress = useRef(Date.now());
   const recoveryPosition = useRef(0);
-  const pendingStart = useRef<{ ids: string[]; index: number; start: number } | null>(null);
+  const pendingStart = useRef<{ ids: string[]; index?: number; start: number } | null>(null);
   const pendingAudition = useRef<{ target: Track; start: number } | null>(null);
   const lastWorkerState = useRef({ key: '', at: 0 });
   const lastPersist = useRef({ at: 0, key: '' });
@@ -263,16 +263,21 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (current.trackId && current.seconds > 0) recordHistory({ trackId: current.trackId, sessionId: current.id, seconds: Math.floor(current.seconds), completed });
   });
 
-  function begin(ids: string[], index = 0, start = 0, autoplay = true, takeover = false): void {
+  function begin(ids: string[], index?: number, start = 0, autoplay = true, takeover = false): void {
     if (!ids.length) return;
     if (autoplay && !claim(takeover)) { pendingStart.current = { ids, index, start }; return; }
     pendingAudition.current = null;
     if (auditionRef.current) endAudition(false);
     pendingStart.current = null;
     finish();
-    let nextIndex = Math.max(0, Math.min(index, ids.length - 1));
+    let nextIndex = index === undefined ? 0 : Math.max(0, Math.min(index, ids.length - 1));
     let queueIds = [...ids];
-    if (snapshot.shuffle) { queueIds = [ids[nextIndex], ...shuffledIds(ids.filter((_, i) => i !== nextIndex))]; nextIndex = 0; }
+    if (snapshot.shuffle) {
+      queueIds = index === undefined
+        ? shuffledIds(ids)
+        : [ids[nextIndex], ...shuffledIds(ids.filter((_, i) => i !== nextIndex))];
+      nextIndex = 0;
+    }
     intent.current = { play: autoplay, position: Math.max(0, start) };
     setPlayRequested(autoplay); cancelRecovery(); setFailure('');
     setSnapshot(old => ({ ...old, queueIds, queueIndex: nextIndex, position: start, trackId: queueIds[nextIndex] }));
@@ -288,7 +293,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   function play(takeover = false): void {
     if (takeover && pendingAudition.current) { const pending = pendingAudition.current; startAudition(pending.target, pending.start, true); return; }
     if (takeover && pendingStart.current) { const pending = pendingStart.current; begin(pending.ids, pending.index, pending.start, true, true); return; }
-    if (!trackId || !audioRef.current?.src) { if (tracks.length) begin(tracks.map(item => item.id), 0, 0, true, takeover); return; }
+    if (!trackId || !audioRef.current?.src) { if (tracks.length) begin(tracks.map(item => item.id), undefined, 0, true, takeover); return; }
     if (!claim(takeover)) return;
     cancelRecovery(); setFailure(''); setPlayRequested(true);
     if (audioRef.current.error || failure) {
