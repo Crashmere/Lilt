@@ -192,6 +192,9 @@ func (s *Store) removePlaybackTemps() error {
 		}
 		for _, f := range files {
 			if strings.HasPrefix(f.Name(), ".encode-") || strings.HasPrefix(f.Name(), ".lilt-") {
+				if info, err := f.Info(); err == nil && time.Since(info.ModTime()) < 30*time.Minute {
+					continue
+				}
 				_ = os.Remove(filepath.Join(dir, f.Name()))
 			}
 		}
