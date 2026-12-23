@@ -35,11 +35,11 @@ function initialQualityMode(): QualityMode {
   return saved === 'original' || saved === 'standard' || saved === 'compact' ? saved : 'auto';
 }
 function initialAutoQuality(): Quality {
+  if (isLANHost()) return 'original';
   const conn = networkInfo();
   if (conn?.saveData || conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '2g' || conn?.effectiveType === '3g' || (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.2)) {
     return 'compact';
   }
-  if (isLANHost()) return 'original';
   if (isMobileClient()) return 'standard';
   if (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 3.5) return 'standard';
   return 'original';
@@ -230,7 +230,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   }
 
   function stepDownAutoQuality(reason: string): boolean {
-    if (qualityModeRef.current !== 'auto' || !track || auditionRef.current) return false;
+    if (qualityModeRef.current !== 'auto' || isLANHost() || !track || auditionRef.current) return false;
     const current = sourceQuality();
     const nextQuality: Quality | undefined = current === 'original' ? 'standard' : current === 'standard' ? 'compact' : undefined;
     if (!nextQuality) return false;
@@ -728,7 +728,10 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
       if (!waitingSince.current) waitingSince.current = now;
       const stalledMs = now - waitingSince.current;
       const curQ = sourceQuality();
-      if (qualityModeRef.current === 'auto' && ((curQ === 'original' && stalledMs >= 5000) || (curQ === 'standard' && stalledMs >= 6000))) {
+      const coldStart = clockRef.current.bufferedEnd <= 0.1;
+      const origWait = coldStart ? 10000 : 5000;
+      const stdWait = coldStart ? 12000 : 6000;
+      if (qualityModeRef.current === 'auto' && !isLANHost() && ((curQ === 'original' && stalledMs >= origWait) || (curQ === 'standard' && stalledMs >= stdWait))) {
         if (stepDownAutoQuality('网络较慢')) return;
       }
       if (document.visibilityState === 'visible' && now - lastProgress.current > 18000) retryPlayback();

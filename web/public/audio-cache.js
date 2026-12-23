@@ -5,7 +5,7 @@ const AUDIO_CACHE_COUNT = 48;
 const AUDIO_MAX_CHUNK = 2 * 1024 * 1024;
 const AUDIO_MIN_CHUNK = 256 * 1024;
 const AUDIO_FIRST_AAC_CHUNK = 384 * 1024;
-const AUDIO_FIRST_ORIG_CHUNK = 512 * 1024;
+const AUDIO_FIRST_ORIG_CHUNK = 2 * 1024 * 1024;
 const AUDIO_NEXT_AAC_CHUNK = 384 * 1024;
 const AUDIO_NEXT_ORIG_CHUNK = 512 * 1024;
 const AUDIO_NEXT_RATE = 192 * 1024;
@@ -69,11 +69,11 @@ function audioIsFreshlyVerified(url, etag, size) {
 
 function audioChunkSize(quality, first = false) {
   const isAAC = quality === 'standard' || quality === 'compact';
-  if (audioThroughput <= 0) return first ? (isAAC ? AUDIO_FIRST_AAC_CHUNK : AUDIO_FIRST_ORIG_CHUNK) : (isAAC ? 512 * 1024 : 1024 * 1024);
+  if (audioThroughput <= 0) return first ? (isAAC ? AUDIO_FIRST_AAC_CHUNK : AUDIO_FIRST_ORIG_CHUNK) : (isAAC ? 512 * 1024 : AUDIO_MAX_CHUNK);
   if (first) {
-    if (audioThroughput < 100 * 1024) return AUDIO_MIN_CHUNK;
-    if (audioThroughput < 300 * 1024) return isAAC ? AUDIO_FIRST_AAC_CHUNK : AUDIO_FIRST_ORIG_CHUNK;
-    return isAAC ? 512 * 1024 : 1024 * 1024;
+    if (audioThroughput < 100 * 1024) return isAAC ? AUDIO_MIN_CHUNK : 512 * 1024;
+    if (audioThroughput < 300 * 1024) return isAAC ? AUDIO_FIRST_AAC_CHUNK : 1024 * 1024;
+    return isAAC ? 512 * 1024 : AUDIO_MAX_CHUNK;
   }
   const maxForQuality = isAAC ? 1024 * 1024 : AUDIO_MAX_CHUNK;
   const target = Math.round(audioThroughput * 4);
@@ -98,8 +98,8 @@ function audioBroadcastMetrics(url, sampleBps, complete, force = false) {
 }
 
 function audioRecordSpeed(bytes, elapsedMs, url, complete, force = false) {
-  if (bytes < 16 * 1024 || elapsedMs < 40) return;
-  const sample = (bytes * 1000) / elapsedMs;
+  if (bytes < 32 * 1024) return;
+  const sample = Math.min(50 * 1024 * 1024, (bytes * 1000) / Math.max(1, elapsedMs));
   audioThroughput = audioThroughput > 0 ? audioThroughput * 0.65 + sample * 0.35 : sample;
   audioBroadcastMetrics(url, sample, complete, force);
 }
@@ -306,7 +306,7 @@ async function audioPrefetchInit(url) {
       audioPrefetchBackoff.delete(url);
       finishLoading({ entry });
       if (!audioRequested(url)) abort.abort();
-      try { await audioRead(entry, response, 0, end, started); }
+      try { await audioRead(entry, response, 0, end, Date.now()); }
       catch (error) { if (!abort.signal.aborted) { if (error.terminal) entry.error = error; entry.failures = 1; entry.retryAt = Date.now() + 1000; } }
       finally { entry.initializing = false; entry.abort = undefined; audioActive = undefined; audioWake(entry); }
     } catch {
@@ -398,7 +398,7 @@ async function audioPumpLoop() {
         const response = await fetch(entry.url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error',
           signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(45000)]),
           headers: { Range: `bytes=${activePlan.start}-${activePlan.end}`, 'If-Range': entry.etag } });
-        await audioRead(entry, response, activePlan.start, activePlan.end, started);
+        await audioRead(entry, response, activePlan.start, activePlan.end, Date.now());
         entry.failures = 0; entry.retryAt = 0;
       } catch (error) {
         if (!entry.abort.signal.aborted) {
@@ -556,7 +556,7 @@ async function audioLoad(request, url) {
     audioActive = entry;
     resolve({ entry, download });
     if (!audioRequested(url)) abort.abort();
-    try { await audioRead(entry, response, start, Math.min(size - 1, start + length - 1), started); }
+    try { await audioRead(entry, response, start, Math.min(size - 1, start + length - 1), Date.now()); }
     catch (error) { if (!abort.signal.aborted) { if (error.terminal) entry.error = error; entry.failures = 1; entry.retryAt = Date.now() + 1000; } }
     finally { entry.initializing = false; entry.abort = undefined; audioActive = undefined; audioWake(entry); }
   }).catch(error => { reject(error); });

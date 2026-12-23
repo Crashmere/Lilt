@@ -1,4 +1,4 @@
-importScripts('/lilt/audio-cache.js'); // audio-cache rev 2
+importScripts('/lilt/audio-cache.js'); // audio-cache rev 3
 
 const ROOT = '/lilt/';
 const PREFIX = 'lilt-shell-v2-';
