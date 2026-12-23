@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { isTransient, streamURL } from './api';
 import { recordHistory } from './storage';
-import type { PlayerState, Track } from './types';
+import type { PlayerState, Quality, QualityMode, Track } from './types';
 import { identity, readLocal, writeLocal } from './utils';
 import { useLyrics } from './lyrics';
 
@@ -14,8 +14,41 @@ export type PlaybackClock = {
 
 type Session = { id: string; trackId: string; seconds: number; lastPosition: number };
 type Lease = { tabId: string; updatedAt: number; playing: boolean };
-const PREFETCH_START = 20;
-const PREFETCH_STOP = 12;
+type NetInfo = { saveData?: boolean; effectiveType?: string; downlink?: number; addEventListener?: (type: string, fn: () => void) => void; removeEventListener?: (type: string, fn: () => void) => void };
+const PREFETCH_START = 15;
+const PREFETCH_STOP = 8;
+const QUALITY_STORAGE_KEY = 'lilt.quality';
+const QUALITY_LABELS: Record<Quality, string> = { compact: '流畅', standard: '标准', original: '原件' };
+
+function networkInfo(): NetInfo | undefined {
+  return (navigator as Navigator & { connection?: NetInfo }).connection;
+}
+function isLANHost(): boolean {
+  const host = location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || /^(?:192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host) || /\.local$/i.test(host);
+}
+function isMobileClient(): boolean {
+  return /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent) || !!window.matchMedia?.('(pointer: coarse)').matches;
+}
+function initialQualityMode(): QualityMode {
+  const saved = readLocal<string>(QUALITY_STORAGE_KEY, 'auto');
+  return saved === 'original' || saved === 'standard' || saved === 'compact' ? saved : 'auto';
+}
+function initialAutoQuality(): Quality {
+  const conn = networkInfo();
+  if (conn?.saveData || conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '2g' || conn?.effectiveType === '3g' || (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.2)) {
+    return 'compact';
+  }
+  if (isLANHost()) return 'original';
+  if (isMobileClient()) return 'standard';
+  if (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 3.5) return 'standard';
+  return 'original';
+}
+function estimatedByteRate(track: Track | undefined, quality: Quality): number {
+  if (quality === 'compact') return 12 * 1024;
+  if (quality === 'standard') return 24 * 1024;
+  return track && track.duration > 0 ? track.size / track.duration : 140 * 1024;
+}
 
 function shuffledIds(ids: string[]): string[] {
   const result = [...ids];
@@ -33,6 +66,17 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   const cacheReady = useRef(false);
   const prefetching = useRef(false);
   const [snapshot, setSnapshot] = useState(initialState);
+  const [qualityMode, setQualityModeState] = useState<QualityMode>(initialQualityMode);
+  const [autoQuality, setAutoQuality] = useState<Quality>(initialAutoQuality);
+  const qualityModeRef = useRef<QualityMode>(qualityMode);
+  const autoQualityRef = useRef<Quality>(autoQuality);
+  qualityModeRef.current = qualityMode;
+  autoQualityRef.current = autoQuality;
+  const activeQuality: Quality = qualityMode === 'auto' ? autoQuality : qualityMode;
+  const measuredBps = useRef(0);
+  const goodSamples = useRef(0);
+  const lastDegradeAt = useRef(0);
+  const waitingSince = useRef(0);
   const clockRef = useRef<PlaybackClock>({ position: snapshot.position || 0, bufferedEnd: 0, playbackRate: 1, revision: 0 });
   const clockListeners = useRef(new Set<() => void>());
   const revisionListeners = useRef(new Set<() => void>());
@@ -127,22 +171,23 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (!intent.current.play || audio.seeking || audio.readyState < 3 || !complete && ahead < PREFETCH_STOP) prefetching.current = false;
     else if (complete || ahead >= PREFETCH_START) prefetching.current = true;
     setLyricsNextId(prefetching.current ? nextTrack?.id || '' : '');
-    const nextUrl = prefetching.current && nextTrack?.audioVersion && nextTrack.size <= 128 * 1024 * 1024
-      ? streamURL(nextTrack, true) : '';
+    const nextQuality = effectiveQualityFor(nextTrack);
+    const nextUrl = prefetching.current && nextTrack?.audioVersion && (nextQuality !== 'original' || nextTrack.size <= 128 * 1024 * 1024)
+      ? streamURL(nextTrack, true, nextQuality) : '';
     const seeking = audio.seeking || audio.readyState < 3;
     const lowAhead = !complete && ahead < PREFETCH_STOP;
     const stateKey = `${source.current.url}|${nextUrl}|${prefetching.current ? 1 : 0}|${intent.current.play ? 1 : 0}|${complete ? 1 : 0}|${seeking ? 1 : 0}|${lowAhead ? 1 : 0}`;
     const now = Date.now();
     if (force || stateKey !== lastWorkerState.current.key || (intent.current.play && now - lastWorkerState.current.at >= 2500)) {
       worker.postMessage({ type: 'lilt-audio-state', current: source.current.url, next: nextUrl, prefetch: prefetching.current, playing: intent.current.play,
-        ahead, complete, seeking, rate: track && track.duration > 0 ? track.size / track.duration : 0 });
+        ahead, complete, seeking, rate: estimatedByteRate(track, sourceQuality()) });
       lastWorkerState.current = { key: stateKey, at: now };
     }
   });
 
   function playbackError(): string {
     if (!navigator.onLine) return '当前无法连接，请联网后重试播放。';
-    return '原件无法播放，请重试或使用支持该格式的浏览器。';
+    return sourceQuality() === 'original' ? '原件无法播放，请重试或切换其他音质。' : '音频加载失败，请重试播放。';
   }
 
   function cancelRecovery(reset = true): void {
@@ -169,10 +214,63 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     });
   }
 
-  function prepareSource(nextTrack: Track, start: number, autoplay: boolean, recovering = false): void {
+  function effectiveQualityFor(target: Track | undefined, mode = qualityModeRef.current, auto = autoQualityRef.current): Quality {
+    const chosen: Quality = mode === 'auto' ? auto : mode;
+    if (chosen === 'original' && mode === 'auto' && target?.mimeType && audioRef.current && !audioRef.current.canPlayType(target.mimeType)) {
+      return 'standard';
+    }
+    return chosen;
+  }
+
+  function sourceQuality(): Quality {
+    const url = source.current.url;
+    if (url.includes('quality=compact')) return 'compact';
+    if (url.includes('quality=standard')) return 'standard';
+    return 'original';
+  }
+
+  function stepDownAutoQuality(reason: string): boolean {
+    if (qualityModeRef.current !== 'auto' || !track || auditionRef.current) return false;
+    const current = sourceQuality();
+    const nextQuality: Quality | undefined = current === 'original' ? 'standard' : current === 'standard' ? 'compact' : undefined;
+    if (!nextQuality) return false;
+    const now = Date.now();
+    if (now - lastDegradeAt.current < 8000) return false;
+    lastDegradeAt.current = now;
+    goodSamples.current = 0;
+    autoQualityRef.current = nextQuality;
+    setAutoQuality(nextQuality);
+    const pos = getPosition();
+    notify(`${reason}，已切至${QUALITY_LABELS[nextQuality]}音质`);
+    prepareSource(track, pos, intent.current.play, false, nextQuality);
+    return true;
+  }
+
+  function setQualityMode(mode: QualityMode): void {
+    writeLocal(QUALITY_STORAGE_KEY, mode);
+    qualityModeRef.current = mode;
+    setQualityModeState(mode);
+    const nextAuto = mode === 'auto' ? initialAutoQuality() : autoQualityRef.current;
+    if (mode === 'auto') {
+      autoQualityRef.current = nextAuto;
+      setAutoQuality(nextAuto);
+      goodSamples.current = 0;
+    }
+    if (track && !auditionRef.current && audioRef.current?.getAttribute('src')) {
+      const targetQuality = effectiveQualityFor(track, mode, nextAuto);
+      if (targetQuality !== sourceQuality()) {
+        prepareSource(track, getPosition(), intent.current.play, false, targetQuality);
+        return;
+      }
+    }
+    updatePrefetch(true);
+  }
+
+  function prepareSource(nextTrack: Track, start: number, autoplay: boolean, recovering = false, qualityOverride?: Quality): void {
     const audio = audioRef.current;
     if (!audio) return;
-    const url = playbackURL(nextTrack);
+    const quality = qualityOverride ?? effectiveQualityFor(nextTrack);
+    const url = playbackURL(nextTrack, quality);
     if (recovering) navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-reset', url });
     prefetching.current = false;
     cancelRecovery(!recovering);
@@ -181,7 +279,9 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     intent.current = { play: autoplay, position: start };
     setPlayRequested(autoplay); setFailure(''); updateClock({ position: start, bufferedEnd: 0 }, true);
     initialSeekPending.current = true;
-    lastProgress.current = Date.now(); recoveryPosition.current = start;
+    const now = Date.now();
+    lastProgress.current = now; recoveryPosition.current = start;
+    waitingSince.current = autoplay ? now : 0;
     setLoading(true);
     audio.volume = snapshot.volume;
     audio.preload = autoplay ? 'auto' : 'metadata';
@@ -189,8 +289,8 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     const worker = navigator.serviceWorker?.controller;
     if (worker) {
       worker.postMessage({ type: 'lilt-audio-state', current: url, next: '', prefetch: false, playing: autoplay, ahead: 0, seeking: autoplay,
-        rate: nextTrack.duration > 0 ? nextTrack.size / nextTrack.duration : 0 });
-      lastWorkerState.current = { key: `${url}||0|${autoplay ? 1 : 0}|0|${autoplay ? 1 : 0}|1`, at: Date.now() };
+        rate: estimatedByteRate(nextTrack, quality) });
+      lastWorkerState.current = { key: `${url}||0|${autoplay ? 1 : 0}|0|${autoplay ? 1 : 0}|1`, at: now };
     }
     const sameSrc = audio.getAttribute('src') === url;
     audio.src = url;
@@ -406,10 +506,10 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     updateClock({ playbackRate: rate }, true);
     syncMediaPosition();
   }
-  function playbackURL(target: Track): string {
+  function playbackURL(target: Track, quality = effectiveQualityFor(target)): string {
     const local = auditionAudio.current;
     return auditionRef.current?.id === target.id && local?.trackId === target.id && local.version === target.audioVersion
-      ? local.url : streamURL(target, !!navigator.serviceWorker?.controller);
+      ? local.url : streamURL(target, !!navigator.serviceWorker?.controller, quality);
   }
   function setAuditionSource(target: Track, url?: string): void {
     if (url) { auditionAudio.current = { trackId: target.id, version: target.audioVersion, url }; return; }
@@ -473,15 +573,25 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     updateClock({ bufferedEnd: end });
     updatePrefetch();
   });
-  const onWaiting = useEffectEvent(() => { if (intent.current.play) setLoading(true); updatePrefetch(); });
-  const onPlaying = useEffectEvent(() => { lastProgress.current = Date.now(); syncPosition(true); syncMediaPosition(); setLoading(false); setFailure(''); onProgress(); });
+  const onWaiting = useEffectEvent(() => {
+    if (intent.current.play) {
+      setLoading(true);
+      if (!waitingSince.current) waitingSince.current = Date.now();
+    }
+    updatePrefetch();
+  });
+  const onPlaying = useEffectEvent(() => {
+    lastProgress.current = Date.now();
+    waitingSince.current = 0;
+    syncPosition(true); syncMediaPosition(); setLoading(false); setFailure(''); onProgress();
+  });
   const onRateChange = useEffectEvent(() => { updateClock({ playbackRate: audioRef.current?.playbackRate || 1 }, true); syncMediaPosition(); });
   const onTime = useEffectEvent(() => {
     const audio = audioRef.current;
     if (!audio || initialSeekPending.current) return;
     const delta = audio.currentTime - session.current.lastPosition;
     if (!auditionRef.current && !audio.paused && !audio.seeking && delta > 0) {
-      session.current.seconds += delta; lastProgress.current = Date.now();
+      session.current.seconds += delta; lastProgress.current = Date.now(); waitingSince.current = 0;
       if (audio.currentTime - recoveryPosition.current >= 5) retries.current = 0;
     }
     session.current.lastPosition = audio.currentTime;
@@ -519,7 +629,14 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
         if (response.status === 401) { failPlayback('设备授权已失效，请重新打开服务。'); return; }
         if (response.status === 404) { failPlayback('曲目已不可用，请选择其他曲目。'); return; }
         const mime = response.headers.get('Content-Type')?.split(';')[0];
-        if (response.ok && code === 4 && mime && !audio.canPlayType(mime)) { failPlayback(playbackError()); return; }
+        if (response.ok && code === 4 && mime && !audio.canPlayType(mime)) {
+          if (sourceQuality() === 'original' && track && !auditionRef.current) {
+            notify('浏览器不支持原格式，已切至标准音质');
+            prepareSource(track, getPosition(), true, false, 'standard');
+            return;
+          }
+          failPlayback(playbackError()); return;
+        }
         if (!response.ok && ![408, 429, 500, 502, 503, 504].includes(response.status)) { failPlayback(playbackError()); return; }
         retryPlayback();
       } catch (error) {
@@ -544,7 +661,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     return () => { if (source.current.trackId === trackId) cancelRecovery(); };
   }, [trackId, !!track]);
 
-  useEffect(() => { updatePrefetch(); }, [nextId, nextTrack?.audioVersion, snapshot.repeat, snapshot.shuffle]);
+  useEffect(() => { updatePrefetch(); }, [nextId, nextTrack?.audioVersion, snapshot.repeat, snapshot.shuffle, qualityMode, autoQuality]);
 
   const mediaPlay = useEffectEvent(() => play());
   const mediaPause = useEffectEvent(() => pause());
@@ -605,7 +722,19 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     if (intent.current.play && lease?.tabId === tabId.current) writeLocal('lilt.playback-lease', { ...lease, updatedAt: Date.now() });
     if (!lease?.playing || lease.tabId === tabId.current) persist(false);
     const audio = audioRef.current;
-    if (intent.current.play && audio && audio.readyState < 3 && document.visibilityState === 'visible' && Date.now() - lastProgress.current > 45000) retryPlayback();
+    if (!intent.current.play || !audio) return;
+    const now = Date.now();
+    if (audio.readyState < 3) {
+      if (!waitingSince.current) waitingSince.current = now;
+      const stalledMs = now - waitingSince.current;
+      const curQ = sourceQuality();
+      if (qualityModeRef.current === 'auto' && ((curQ === 'original' && stalledMs >= 5000) || (curQ === 'standard' && stalledMs >= 6000))) {
+        if (stepDownAutoQuality('网络较慢')) return;
+      }
+      if (document.visibilityState === 'visible' && now - lastProgress.current > 18000) retryPlayback();
+    } else {
+      waitingSince.current = 0;
+    }
   });
   const historyHeartbeat = useEffectEvent(() => { if (playing) finish(); });
   const onStorage = useEffectEvent((event: StorageEvent) => {
@@ -623,28 +752,94 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     syncMediaPosition();
     updatePrefetch(true);
   });
+  const onWorkerMessage = useEffectEvent((event: MessageEvent) => {
+    const data = event.data;
+    if (data?.type === 'lilt-audio-ready') {
+      cacheReady.current = true;
+      if (typeof data.bps === 'number' && data.bps > 0) measuredBps.current = data.bps;
+      updatePrefetch(true);
+      return;
+    }
+    if (data?.type !== 'lilt-audio-metrics' || typeof data.bps !== 'number' || data.bps <= 0) return;
+    const bps = data.bps;
+    measuredBps.current = bps;
+    if (qualityModeRef.current !== 'auto' || auditionRef.current) return;
+    const curQ = sourceQuality();
+    const audio = audioRef.current;
+    let ahead = 0;
+    if (audio) {
+      for (let i = 0; i < audio.buffered.length; i++) {
+        if (audio.buffered.start(i) <= audio.currentTime + 0.1 && audio.buffered.end(i) >= audio.currentTime) {
+          ahead = audio.buffered.end(i) - audio.currentTime;
+        }
+      }
+    }
+    const isCurrentUrl = data.url === source.current.url;
+    if (isCurrentUrl && intent.current.play && !data.complete) {
+      if (curQ === 'original' && bps < 140 * 1024 && ahead < 10) {
+        stepDownAutoQuality('网络较慢');
+        return;
+      }
+      if (curQ === 'standard' && bps < 34 * 1024 && ahead < 8) {
+        stepDownAutoQuality('网络较慢');
+        return;
+      }
+    }
+    // Gentle upgrade for upcoming tracks once sustained bandwidth recovers.
+    const now = Date.now();
+    const targetAuto = autoQualityRef.current;
+    if (targetAuto === 'compact' && bps >= 110 * 1024 && now - lastDegradeAt.current > 45000) {
+      goodSamples.current++;
+      if (goodSamples.current >= 2) {
+        goodSamples.current = 0;
+        autoQualityRef.current = 'standard';
+        setAutoQuality('standard');
+        updatePrefetch(true);
+      }
+    } else if (targetAuto === 'standard' && (!isMobileClient() || isLANHost()) && bps >= 320 * 1024 && now - lastDegradeAt.current > 60000) {
+      goodSamples.current++;
+      if (goodSamples.current >= 3) {
+        goodSamples.current = 0;
+        autoQualityRef.current = 'original';
+        setAutoQuality('original');
+        updatePrefetch(true);
+      }
+    } else if (bps < 80 * 1024) {
+      goodSamples.current = 0;
+    }
+  });
+  const onConnectionChange = useEffectEvent(() => {
+    if (qualityModeRef.current !== 'auto') return;
+    const nextAuto = initialAutoQuality();
+    if (nextAuto !== autoQualityRef.current) {
+      autoQualityRef.current = nextAuto;
+      setAutoQuality(nextAuto);
+      updatePrefetch(true);
+    }
+  });
   useEffect(() => {
-    const workerReady = (event: MessageEvent) => { if (event.data?.type === 'lilt-audio-ready') { cacheReady.current = true; updatePrefetch(true); } };
     const ping = () => { lastWorkerState.current = { key: '', at: 0 }; navigator.serviceWorker?.controller?.postMessage({ type: 'lilt-audio-ping' }); };
-    navigator.serviceWorker?.addEventListener('message', workerReady);
+    navigator.serviceWorker?.addEventListener('message', onWorkerMessage);
     navigator.serviceWorker?.addEventListener('controllerchange', ping);
     ping();
+    const conn = networkInfo();
+    conn?.addEventListener?.('change', onConnectionChange);
     window.addEventListener('storage', onStorage);
     window.addEventListener('lilt-video-claim', videoClaim);
     window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', visible);
     window.addEventListener('online', reconnect);
     document.addEventListener('visibilitychange', visible);
-    return () => { cancelRecovery(); window.removeEventListener('storage', onStorage); window.removeEventListener('lilt-video-claim', videoClaim); window.removeEventListener('pagehide', leave); window.removeEventListener('pageshow', visible); window.removeEventListener('online', reconnect); document.removeEventListener('visibilitychange', visible); navigator.serviceWorker?.removeEventListener('message', workerReady); navigator.serviceWorker?.removeEventListener('controllerchange', ping); };
+    return () => { cancelRecovery(); conn?.removeEventListener?.('change', onConnectionChange); window.removeEventListener('storage', onStorage); window.removeEventListener('lilt-video-claim', videoClaim); window.removeEventListener('pagehide', leave); window.removeEventListener('pageshow', visible); window.removeEventListener('online', reconnect); document.removeEventListener('visibilitychange', visible); navigator.serviceWorker?.removeEventListener('message', onWorkerMessage); navigator.serviceWorker?.removeEventListener('controllerchange', ping); };
   }, []);
   useEffect(() => {
     if (!playRequested) return;
-    const tick = setInterval(heartbeat, 3000);
+    const tick = setInterval(heartbeat, 2000);
     return () => clearInterval(tick);
   }, [playRequested]);
   useEffect(() => {
     if (!playing) return;
-    const historyTick = setInterval(historyHeartbeat, 15000);
+    const historyTick = setInterval(historyHeartbeat, 60000);
     return () => clearInterval(historyTick);
   }, [playing]);
   useEffect(() => {
@@ -657,7 +852,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
 
   return {
     audioRef, lyrics, snapshot, track, trackId, queue, playing, loading, playRequested, failure,
-    conflict, setConflict,
+    conflict, setConflict, qualityMode, activeQuality, setQualityMode,
     subscribeClock, getClock, subscribeRevision, getRevision, getPlaybackRate,
     begin, play, pause, seek, getPosition, next, previous, enqueue, reorder, remove, removeTracks, setVolume,
     startAudition, endAudition, setAuditionSource, setAuditionToggle, setPlaybackRate, auditionTrack,

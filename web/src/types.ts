@@ -21,4 +21,5 @@ export type Upload = { id: string; filename: string; size: number; offset: numbe
 export type HistoryEntry = { id: string; trackId: string; sessionId: string; seconds: number; completed: boolean; playedAt: string; updatedAt: string };
 export type PlayerState = { trackId: string; position: number; queueIds: string[]; queueIndex: number; shuffle: boolean; repeat: 'off' | 'all' | 'one'; volume: number; updatedAt: string };
 export type Quality = 'original' | 'standard' | 'compact';
+export type QualityMode = 'auto' | Quality;
 export type View = { kind: 'home' | 'library' | 'mvs' | 'albums' | 'artists' | 'favorites' | 'playlists' | 'history' | 'stats' | 'trash' | 'album' | 'artist' | 'playlist'; id?: string };

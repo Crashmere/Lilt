@@ -495,6 +495,7 @@ func (s *Store) importAudio(ctx context.Context, u Upload, replaceID, source str
 		return Track{}, false, err
 	}
 	s.invalidateLibrary()
+	s.queuePlaybackWarmup(t.ID)
 	if u.ID != "" {
 		os.Remove(s.uploadPath(u.ID))
 	}

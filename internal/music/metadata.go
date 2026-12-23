@@ -329,11 +329,21 @@ SELECT fingerprint,id,json_extract(document,'$.size') FROM tracks WHERE id=?`, w
 		if err = s.db.QueryRow("SELECT COUNT(*) FROM tracks WHERE fingerprint=?", w.OldHash).Scan(&refs); err != nil {
 			return err
 		}
+		oldDir := filepath.Join(s.dir, "playback", w.OldHash)
+		newDir := filepath.Join(s.dir, "playback", w.Hash)
 		if refs == 0 {
-			if err = os.RemoveAll(filepath.Join(s.dir, "playback", w.OldHash)); err != nil {
-				return err
+			// Metadata writeback preserves audio bytes; carry over existing AAC derivatives when possible.
+			if _, statErr := os.Stat(oldDir); statErr == nil {
+				if _, dstErr := os.Stat(newDir); os.IsNotExist(dstErr) {
+					if renameErr := os.Rename(oldDir, newDir); renameErr != nil {
+						_ = os.RemoveAll(oldDir)
+					}
+				} else if err = os.RemoveAll(oldDir); err != nil {
+					return err
+				}
 			}
 		}
+		s.queuePlaybackWarmup(w.Track.ID)
 	}
 	if err = os.Remove(filepath.Join(s.dir, w.Staged)); err != nil && !os.IsNotExist(err) {
 		return err

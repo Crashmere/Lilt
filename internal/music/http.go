@@ -418,27 +418,37 @@ func serveOpenedFile(w http.ResponseWriter, r *http.Request, name string, file *
 	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 
+func (s *server) openPlayback(r *http.Request, quality string) (Track, string, PlaybackInfo, *os.File, error) {
+	for attempt := 0; ; attempt++ {
+		t, hash, path, err := s.mediaTrack(r)
+		if err != nil {
+			return t, hash, PlaybackInfo{}, nil, err
+		}
+		info, err := s.store.playback(r.Context(), t, hash, path, quality)
+		if err != nil {
+			if os.IsNotExist(err) && attempt == 0 {
+				continue
+			}
+			return t, hash, PlaybackInfo{}, nil, err
+		}
+		file, err := os.Open(info.Path)
+		if !os.IsNotExist(err) || attempt == 1 {
+			return t, hash, info, file, err
+		}
+	}
+}
+
 func (s *server) stream(w http.ResponseWriter, r *http.Request) {
 	quality := r.URL.Query().Get("quality")
 	if quality == "" || quality == "original" {
 		s.original(w, r, false)
 		return
 	}
-	s.store.mu.Lock()
-	t, hash, path, err := s.mediaTrack(r)
-	if err != nil {
-		s.store.mu.Unlock()
-		apiError(w, err)
+	if quality != "standard" && quality != "compact" {
+		apiError(w, ErrInvalid)
 		return
 	}
-	info, err := s.store.playback(r.Context(), t, hash, path, quality)
-	if err != nil {
-		s.store.mu.Unlock()
-		apiError(w, err)
-		return
-	}
-	file, err := os.Open(info.Path)
-	s.store.mu.Unlock()
+	t, hash, info, file, err := s.openPlayback(r, quality)
 	if err != nil {
 		apiError(w, err)
 		return

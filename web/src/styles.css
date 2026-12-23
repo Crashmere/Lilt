@@ -135,6 +135,16 @@
 .player-bar .volume-control input::-webkit-slider-thumb{background:var(--player-accent)}
 .player-bar .volume-control input::-moz-range-thumb{background:var(--player-accent)}
 .volume-control>span{width:34px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;color:#77777d}
+.quality-button{height:24px;padding:0 8px;border:1px solid #d7d7db;border-radius:999px;background:#f4f4f6;color:#4f4f55;font-size:11px;font-weight:600;line-height:1;letter-spacing:.02em;white-space:nowrap;transition:background-color .16s ease,border-color .16s ease,color .16s ease}
+.quality-button:hover,.quality-button.active{border-color:var(--player-accent);background:var(--player-soft);color:var(--player-accent)}
+.quality-popover{min-width:210px;padding:6px;display:flex;flex-direction:column;gap:2px}
+.quality-option{display:flex;align-items:center;justify-content:space-between;gap:14px;width:100%;padding:8px 10px;border-radius:9px;text-align:left;color:#303034;transition:background-color .14s ease}
+.quality-option:hover{background:#f1f2ee}
+.quality-option.active{background:var(--player-soft);color:var(--player-accent)}
+.quality-option>span{display:flex;flex-direction:column;gap:2px}
+.quality-option strong{font-size:12px;font-weight:650;line-height:1.2}
+.quality-option small{font-size:10px;line-height:1.2;color:#7b7d76}
+.quality-option.active small{color:var(--player-accent);opacity:.85}
 
 /* Light passes through the original alpha masks; the glyph assets stay unchanged. */
 @media(hover:hover) and (pointer:fine){
@@ -189,7 +199,8 @@
   .transport{grid-row:2;grid-column:1}
   .player-options{position:static;display:contents}
   .player-more-actions{position:absolute;right:10px;top:13px}
-  .player-view-actions{grid-row:2;grid-column:2}
+  .player-view-actions{grid-row:2;grid-column:2;gap:8px}
+  .quality-button{height:22px;padding:0 6px;font-size:10px}
   .player-popover{right:0;bottom:calc(100% + 12px);max-width:calc(100vw - 20px)}
 }
 

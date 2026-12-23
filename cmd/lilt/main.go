@@ -40,7 +40,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: lilt serve [--addr ADDRESS] [--data DIRECTORY] [--prefix /lilt/] | lilt check --data DIRECTORY | lilt lyrics-worker --data DIRECTORY [--model-root DIRECTORY] | lilt repair-cover --data DIRECTORY --track ID (stop the server first)")
+		return fmt.Errorf("usage: lilt serve [--addr ADDRESS] [--data DIRECTORY] [--prefix /lilt/] | lilt check --data DIRECTORY | lilt pretranscode --data DIRECTORY [--workers N] [--qualities standard,compact] | lilt lyrics-worker --data DIRECTORY [--model-root DIRECTORY] | lilt repair-cover --data DIRECTORY --track ID (stop the server first)")
 	}
 	command := os.Args[1]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -49,6 +49,8 @@ func run() error {
 	prefix := flags.String("prefix", env("LILT_PREFIX", "/lilt/"), "Application URL prefix")
 	track := flags.String("track", "", "Track ID for offline display-cover repair")
 	modelRoot := flags.String("model-root", env("LILT_LYRICS_MODEL_ROOT", "/opt/lilt/bin/lyrics-model"), "Isolated lyrics model runtime and weights directory")
+	workers := flags.Int("workers", 3, "Concurrent worker count for pretranscode")
+	qualities := flags.String("qualities", "standard,compact", "Comma-separated qualities for pretranscode")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -69,6 +71,15 @@ func run() error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return music.RunLyricsWorker(ctx, *data, *modelRoot)
+	}
+	if command == "pretranscode" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		result, err := music.Pretranscode(ctx, *data, *workers, strings.Split(*qualities, ","))
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 	if command != "serve" && command != "repair-cover" {
 		return fmt.Errorf("unknown command: %s", command)
@@ -114,6 +125,7 @@ func run() error {
 			origins = append(origins, origin)
 		}
 	}
+	store.StartPlaybackWarmup()
 	handler, err := music.NewHandler(store, music.ServerConfig{Prefix: canonical, Origins: origins, Version: version, Assets: assets})
 	if err != nil {
 		return err

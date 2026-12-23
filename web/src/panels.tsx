@@ -6,7 +6,7 @@ import { TrackCredits, type CollectionNavigation } from './track-links';
 import { useClockRevision, usePlaybackClock, type Player } from './player';
 import type { PlaylistMemberships } from './playlist-memberships';
 import { PLAYLIST_KINDS, PLAYLIST_LABELS } from './playlist-kinds';
-import type { Artist, MediaKind, Playlist, Rules, Track, Upload } from './types';
+import type { Artist, MediaKind, Playlist, Quality, QualityMode, Rules, Track, Upload } from './types';
 import { ArtistInput, joinArtists, mergeArtists, splitArtists } from './artist-input';
 import type { Uploader, UploadPlaylist } from './upload';
 import { droppedFiles } from './drop-files';
@@ -46,15 +46,25 @@ function PlayerProgress({ player, totalDuration }: { player: Player; totalDurati
   return <div className="player-progress" title={`${duration(position)} / ${duration(totalDuration)}`}><div className="player-seek" style={{ '--progress': `${progress * 100}%`, '--buffered': `${buffered * 100}%` } as React.CSSProperties}><input type="range" aria-label="播放进度" aria-valuetext={`${duration(position)} / ${duration(totalDuration)}`} min={0} max={totalDuration || 1} step="0.1" value={progress * totalDuration} disabled={totalDuration <= 0} onChange={event => player.seek(Number(event.target.value))} onPointerDown={startSeek} onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) seekAtPointer(event); }} onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) { seekAtPointer(event); event.currentTarget.releasePointerCapture(event.pointerId); } }} /></div></div>;
 }
 
+const QUALITY_TIER_LABEL: Record<Quality, string> = { compact: '流畅', standard: '标准', original: '原件' };
+const QUALITY_CHOICES: { value: QualityMode; label: string; detail: string }[] = [
+  { value: 'auto', label: '自动', detail: '按网络自动切换' },
+  { value: 'compact', label: '流畅', detail: 'AAC 96k · 极弱网省流' },
+  { value: 'standard', label: '标准', detail: 'AAC 192k · 移动均衡' },
+  { value: 'original', label: '原件', detail: '无损原文件' },
+];
+
 export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collectionNavigation }: { player: Player; panel: 'queue' | 'lyrics' | null; onQueue: () => void; onLyrics: () => void; onMore: (track: Track) => void; collectionNavigation: CollectionNavigation }) {
   const [volumeOpen, setVolumeOpen] = useState(false);
+  const [qualityOpen, setQualityOpen] = useState(false);
   const optionsRef = useRef<HTMLDivElement>(null);
   const unmutedVolume = useRef(player.snapshot.volume || 0.8);
   const totalDuration = player.track?.duration || 0;
+  const qualityPill = player.qualityMode === 'auto' ? '自动' : QUALITY_TIER_LABEL[player.qualityMode];
 
   useEffect(() => {
-    const outside = (event: PointerEvent) => { if (!optionsRef.current?.contains(event.target as Node)) setVolumeOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setVolumeOpen(false); };
+    const outside = (event: PointerEvent) => { if (!optionsRef.current?.contains(event.target as Node)) { setVolumeOpen(false); setQualityOpen(false); } };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { setVolumeOpen(false); setQualityOpen(false); } };
     document.addEventListener('pointerdown', outside);
     document.addEventListener('keydown', escape);
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); };
@@ -80,13 +90,24 @@ export function PlayerBar({ player, panel, onQueue, onLyrics, onMore, collection
     </div>
     <div className="player-options" ref={optionsRef}>
       <div className="player-more-actions">
-        <button className="icon-button more-button" aria-label="当前歌曲更多功能" title="更多功能" disabled={!player.track} onClick={() => { setVolumeOpen(false); if (player.track) onMore(player.track); }}><PlayerGlyph name="more" /></button>
+        <button className="icon-button more-button" aria-label="当前歌曲更多功能" title="更多功能" disabled={!player.track} onClick={() => { setVolumeOpen(false); setQualityOpen(false); if (player.track) onMore(player.track); }}><PlayerGlyph name="more" /></button>
       </div>
       <div className="player-view-actions">
-        <button className={`icon-button lyrics-button ${panel === 'lyrics' ? 'active' : ''}`} aria-label="歌词" aria-pressed={panel === 'lyrics'} onClick={() => { setVolumeOpen(false); onLyrics(); }}><PlayerGlyph name="lyrics" /></button>
-        <button className={`icon-button queue-button ${panel === 'queue' ? 'active' : ''}`} aria-label="播放队列" aria-pressed={panel === 'queue'} onClick={() => { setVolumeOpen(false); onQueue(); }}><PlayerGlyph name="queue" /></button>
-        <button className="icon-button volume-button" aria-label="调整音量" aria-expanded={volumeOpen} onClick={() => setVolumeOpen(old => !old)}><PlayerGlyph name="volume" /></button>
+        <button type="button" className={`quality-button ${qualityOpen ? 'active' : ''}`} aria-label={`音质：${player.qualityMode === 'auto' ? `自动（当前${QUALITY_TIER_LABEL[player.activeQuality]}）` : QUALITY_TIER_LABEL[player.qualityMode]}`} title={player.qualityMode === 'auto' ? `音质：自动（当前${QUALITY_TIER_LABEL[player.activeQuality]}）` : `音质：${QUALITY_TIER_LABEL[player.qualityMode]}`} aria-expanded={qualityOpen} onClick={() => { setVolumeOpen(false); setQualityOpen(old => !old); }}>{qualityPill}</button>
+        <button className={`icon-button lyrics-button ${panel === 'lyrics' ? 'active' : ''}`} aria-label="歌词" aria-pressed={panel === 'lyrics'} onClick={() => { setVolumeOpen(false); setQualityOpen(false); onLyrics(); }}><PlayerGlyph name="lyrics" /></button>
+        <button className={`icon-button queue-button ${panel === 'queue' ? 'active' : ''}`} aria-label="播放队列" aria-pressed={panel === 'queue'} onClick={() => { setVolumeOpen(false); setQualityOpen(false); onQueue(); }}><PlayerGlyph name="queue" /></button>
+        <button className="icon-button volume-button" aria-label="调整音量" aria-expanded={volumeOpen} onClick={() => { setQualityOpen(false); setVolumeOpen(old => !old); }}><PlayerGlyph name="volume" /></button>
       </div>
+      {qualityOpen && <div className="player-popover quality-popover" role="dialog" aria-label="播放音质">
+        {QUALITY_CHOICES.map(choice => {
+          const selected = player.qualityMode === choice.value;
+          const detail = choice.value === 'auto' ? `当前：${QUALITY_TIER_LABEL[player.activeQuality]}` : choice.detail;
+          return <button key={choice.value} type="button" className={`quality-option ${selected ? 'active' : ''}`} aria-pressed={selected} onClick={() => { player.setQualityMode(choice.value); setQualityOpen(false); }}>
+            <span><strong>{choice.label}</strong><small>{detail}</small></span>
+            {selected && <Check size={14} />}
+          </button>;
+        })}
+      </div>}
       {volumeOpen && <div className="player-popover volume-control" role="dialog" aria-label="音量设置"><button className="icon-button mute-button" data-muted={player.snapshot.volume === 0} aria-label={player.snapshot.volume ? '静音' : '取消静音'} onClick={toggleMute}><PlayerGlyph name="volume" /></button><input type="range" min={0} max={1} step="0.01" value={player.snapshot.volume} style={{ '--progress': `${player.snapshot.volume * 100}%` } as React.CSSProperties} aria-label="音量" onChange={event => player.setVolume(Number(event.target.value))} /><span>{Math.round(player.snapshot.volume * 100)}%</span></div>}
     </div>
   </footer>;

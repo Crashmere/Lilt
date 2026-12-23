@@ -32,6 +32,10 @@ type Store struct {
 	mvCancel        context.CancelFunc
 	mvContext       context.Context
 	mvWorkers       sync.WaitGroup
+	playbackMu      sync.Mutex
+	playbackCalls   map[string]*playbackCall
+	playbackSem     chan struct{}
+	warmupCh        chan string
 }
 
 func (s *Store) invalidateLibrary() { s.libraryRevision.Add(1) }
@@ -159,6 +163,9 @@ UPDATE history_metrics SET counted=1 WHERE counted=0 AND EXISTS (
 	s.mvContext, s.mvCancel = context.WithCancel(context.Background())
 	s.mvJobs = map[string]*mvPlaybackJob{}
 	s.mvAudioJobs = map[string]*mvAudioJob{}
+	s.playbackCalls = map[string]*playbackCall{}
+	s.playbackSem = make(chan struct{}, 2)
+	s.warmupCh = make(chan string, 256)
 	if err = s.finishMetadataWrite(); err != nil {
 		db.Close()
 		return nil, err
@@ -168,6 +175,10 @@ UPDATE history_metrics SET counted=1 WHERE counted=0 AND EXISTS (
 		return nil, err
 	}
 	if err = s.removeMVTemps(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = s.removePlaybackTemps(); err != nil {
 		db.Close()
 		return nil, err
 	}
