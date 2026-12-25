@@ -32,6 +32,42 @@ type playbackCall struct {
 	err  error
 }
 
+const maxWarmupDuration = 30 * 60
+
+func compatibleOriginalForQuality(track Track, quality string) bool {
+	if track.Format != "aac" {
+		return false
+	}
+	if track.Container != "mp4" && track.MIMEType != "audio/mp4" {
+		return false
+	}
+	if track.Channels < 1 || track.Channels > 2 || track.SampleRate <= 0 || track.SampleRate > 48000 {
+		return false
+	}
+	switch quality {
+	case "standard":
+		return track.Bitrate > 0 && track.Bitrate <= 224000
+	case "compact":
+		return track.Bitrate > 0 && track.Bitrate <= 112000
+	default:
+		return false
+	}
+}
+
+func playbackEncodeTimeout(duration float64) time.Duration {
+	timeout := 5 * time.Minute
+	if duration > 0 {
+		scaled := time.Duration(duration/20)*time.Second + 3*time.Minute
+		if scaled > timeout {
+			timeout = scaled
+		}
+	}
+	if timeout > 45*time.Minute {
+		timeout = 45 * time.Minute
+	}
+	return timeout
+}
+
 func playbackCached(dataDir, fingerprint, quality string) (PlaybackInfo, bool) {
 	dir := filepath.Join(dataDir, "playback", fingerprint)
 	path := filepath.Join(dir, quality+".m4a")
@@ -80,7 +116,7 @@ func encodePlaybackDerivative(ctx context.Context, dataDir string, track Track, 
 		}
 		rate = min(max(rate, 8000), 48000)
 		t := strconv.Itoa(max(1, threads))
-		encCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		encCtx, cancel := context.WithTimeout(ctx, playbackEncodeTimeout(track.Duration))
 		defer cancel()
 		_, err = runMedia(encCtx, "ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", t, "-filter_threads", "1", "-protocol_whitelist", "file,pipe", "-format_whitelist", allowedFormats, "-i", original, "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-c:a", "aac", "-b:a", bitrate, "-ac", strconv.Itoa(channels), "-ar", strconv.Itoa(rate), "-threads", t, "-movflags", "+faststart", "-f", "ipod", name)
 		if err != nil {
@@ -125,7 +161,7 @@ func encodePlaybackDerivative(ctx context.Context, dataDir string, track Track, 
 }
 
 func (s *Store) playback(ctx context.Context, track Track, fingerprint, original, quality string) (PlaybackInfo, error) {
-	if quality == "original" {
+	if quality == "original" || compatibleOriginalForQuality(track, quality) {
 		return PlaybackInfo{Path: original, Format: track.Format, Bitrate: track.Bitrate, SampleRate: track.SampleRate, Channels: track.Channels}, nil
 	}
 	if quality != "standard" && quality != "compact" {
@@ -158,7 +194,7 @@ func (s *Store) playback(ctx context.Context, track Track, fingerprint, original
 			}
 			// Detached from individual HTTP range probes so a quick browser probe
 			// cancellation does not discard a nearly finished transcode.
-			encCtx, cancel := context.WithTimeout(s.mvContext, 5*time.Minute)
+			encCtx, cancel := context.WithTimeout(s.mvContext, playbackEncodeTimeout(track.Duration))
 			defer cancel()
 			call.info, call.err = encodePlaybackDerivative(encCtx, s.dir, track, fingerprint, original, quality, 2)
 		}()
@@ -227,7 +263,7 @@ func (s *Store) StartPlaybackWarmup() {
 				return
 			case id := <-s.warmupCh:
 				t, hash, relative, err := s.track(s.mvContext, id)
-				if err != nil || t.DeletedAt != "" {
+				if err != nil || t.DeletedAt != "" || t.Duration > maxWarmupDuration {
 					continue
 				}
 				original, err := s.objectPath(relative)
@@ -237,6 +273,9 @@ func (s *Store) StartPlaybackWarmup() {
 				for _, quality := range []string{"standard", "compact"} {
 					if s.mvContext.Err() != nil {
 						return
+					}
+					if compatibleOriginalForQuality(t, quality) {
+						continue
 					}
 					if _, ok := playbackCached(s.dir, hash, quality); ok {
 						continue
@@ -323,6 +362,10 @@ func Pretranscode(ctx context.Context, dataDir string, workers int, qualities []
 				continue
 			}
 			seen[key] = true
+			if compatibleOriginalForQuality(t, q) {
+				skipped++
+				continue
+			}
 			if _, ok := playbackCached(abs, hash, q); ok {
 				skipped++
 				continue

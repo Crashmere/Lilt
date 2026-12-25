@@ -11,6 +11,9 @@ const AUDIO_NEXT_ORIG_CHUNK = 512 * 1024;
 const AUDIO_NEXT_RATE = 192 * 1024;
 const AUDIO_NEXT_FULL_RATE = 512 * 1024;
 const AUDIO_SMALL_FILE_LIMIT = 10 * 1024 * 1024;
+const AUDIO_STREAM_WINDOW = 8 * 1024 * 1024;
+const AUDIO_FAST_THROUGHPUT = 1024 * 1024;
+const AUDIO_MAX_FILL_SECONDS = 120;
 const AUDIO_CLIENT_TTL = 90000;
 const AUDIO_VERIFY_TTL = 180000;
 const AUDIO_VALID_QUALITIES = new Set(['original', 'standard', 'compact']);
@@ -22,6 +25,8 @@ const audioChecks = new Map();
 const audioVerified = new Map();
 const audioPrefetchDone = new Map();
 const audioPrefetchBackoff = new Map();
+const audioBypass = new Set();
+const audioConstructed = new Set();
 let audioStorage = Promise.resolve();
 let audioNetwork = Promise.resolve();
 let audioPumping;
@@ -42,6 +47,17 @@ function audioURL(value) {
       && AUDIO_VALID_QUALITIES.has(quality) && url.searchParams.get('buffer') === '1'
       && /^[a-f0-9]{64}$/.test(url.searchParams.get('v') || '') ? url.href : '';
   } catch { return ''; }
+}
+
+function audioIsLAN() {
+  const host = self.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || /^(?:192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host) || /\.local$/i.test(host);
+}
+
+function audioMarkBypass(url) {
+  if (!url) return;
+  if (audioBypass.size >= 256 && !audioBypass.has(url)) audioBypass.clear();
+  audioBypass.add(url);
 }
 
 function audioQuality(url) {
@@ -152,12 +168,13 @@ function audioRetain(size) {
 }
 
 function audioRange(value, size) {
-  if (!value) return { start: 0, end: size - 1, partial: false };
+  if (!value) return { start: 0, end: size - 1, partial: false, openEnd: false };
   const match = /^bytes=(\d*)-(\d*)$/.exec(value);
   if (!match || !match[1] && !match[2]) return;
+  const openEnd = !!match[1] && !match[2];
   const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
   const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
-  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end && start < size ? { start, end, partial: true } : undefined;
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end && start < size ? { start, end, partial: true, openEnd } : undefined;
 }
 
 // Sorted sparse parts let metadata tail reads and seeks share the same bytes as the fill.
@@ -198,12 +215,16 @@ function audioPlan(entry) {
   if (!current.length && !next.length && !editor && !activeConsumer) return;
   const quality = audioQuality(entry.url);
   const isSmall = entry.size <= AUDIO_SMALL_FILE_LIMIT || quality !== 'original';
-  const urgent = current.some(state => state.seeking || state.ahead < 30 || isSmall)
+  // Finish caching the active track promptly on LAN or fast links so the SW
+  // pump never lingers past Chromium's 5-minute execution timeout.
+  const fastFill = isSmall || audioIsLAN() || audioThroughput >= AUDIO_FAST_THROUGHPUT;
+  const urgent = current.some(state => state.seeking || state.ahead < 30 || fastFill)
     || (activeConsumer && !current.length && !next.length && !editor);
   if (!urgent && audioForeground > 0) return;
   const start = consumerStart !== undefined ? consumerStart : audioMissing(entry, 0);
   if (start >= entry.size) return;
   const rate = Math.max(12 * 1024, ...current.map(state => state.rate || entry.rate), entry.rate || 0);
+  const minFillRate = Math.max(rate * 1.5, Math.ceil(entry.size / AUDIO_MAX_FILL_SECONDS));
   const fullNext = next.some(state => state.complete);
   const nextChunkBase = quality === 'original' ? AUDIO_NEXT_ORIG_CHUNK : AUDIO_NEXT_AAC_CHUNK;
   const nextLimit = Math.min(entry.size, Math.max(nextChunkBase, Math.ceil(entry.rate * 15) + (quality === 'original' ? 256 * 1024 : 64 * 1024)));
@@ -213,15 +234,15 @@ function audioPlan(entry) {
   const length = urgent || editor || fullNext
     ? adaptive
     : current.length
-      ? Math.min(adaptive, Math.max(AUDIO_MIN_CHUNK, Math.ceil(rate * 15)))
+      ? Math.min(adaptive, Math.max(AUDIO_MIN_CHUNK, Math.ceil(minFillRate * 15)))
       : Math.min(nextChunkBase, Math.max(AUDIO_MIN_CHUNK, nextLimit - entry.received));
   const { part } = audioPart(entry, start);
   const pacingRate = urgent || editor
     ? 0
     : current.length
-      ? (isSmall ? 0 : rate * 1.5)
+      ? (fastFill ? 0 : minFillRate)
       : fullNext
-        ? (isSmall ? 0 : AUDIO_NEXT_FULL_RATE)
+        ? (fastFill ? 0 : AUDIO_NEXT_FULL_RATE)
         : AUDIO_NEXT_RATE;
   return {
     entry,
@@ -287,7 +308,7 @@ async function audioPrefetchInit(url) {
       const retainable = size > 0 && size <= AUDIO_FILE_LIMIT && audioRetain(size);
       if (response.status !== 206 || !match || Number(match[1]) !== 0 || !retainable || etag !== audioExpectedETag(url)) {
         await response.body?.cancel();
-        if (size > AUDIO_FILE_LIMIT) audioMarkPrefetchDone(url);
+        if (size > AUDIO_FILE_LIMIT) { audioMarkBypass(url); audioMarkPrefetchDone(url); }
         else audioRecordPrefetchFailure(url, size > 0 && size <= AUDIO_FILE_LIMIT ? retainable : true);
         if (audioEntries.get(url) === pending) audioEntries.delete(url);
         finishLoading({});
@@ -458,12 +479,18 @@ function audioBody(entry, start, end) {
 }
 
 function audioResponse(entry, range) {
+  // Bound open-ended JS ReadableStream responses so long tracks close cleanly
+  // instead of keeping a Service Worker stream alive past browser idle limits;
+  // follow-up Range requests hit the completed cache seamlessly.
+  const end = !entry.blob && range.partial && range.openEnd && range.end - range.start + 1 > AUDIO_STREAM_WINDOW
+    ? Math.min(entry.size - 1, range.start + AUDIO_STREAM_WINDOW - 1)
+    : range.end;
   const headers = new Headers(entry.headers);
   headers.delete('Content-Encoding'); headers.delete('Content-Range');
-  headers.set('Accept-Ranges', 'bytes'); headers.set('Content-Length', String(range.end - range.start + 1));
-  if (range.partial) headers.set('Content-Range', `bytes ${range.start}-${range.end}/${entry.size}`);
+  headers.set('Accept-Ranges', 'bytes'); headers.set('Content-Length', String(end - range.start + 1));
+  if (range.partial) headers.set('Content-Range', `bytes ${range.start}-${end}/${entry.size}`);
   headers.set('X-Lilt-Buffer', entry.complete ? 'complete' : 'stream');
-  return new Response(entry.blob ? entry.blob.slice(range.start, range.end + 1).stream() : audioBody(entry, range.start, range.end), { status: range.partial ? 206 : 200, headers });
+  return new Response(entry.blob ? entry.blob.slice(range.start, end + 1).stream() : audioBody(entry, range.start, end), { status: range.partial ? 206 : 200, headers });
 }
 
 function audioPersist(entry) {
@@ -548,7 +575,9 @@ async function audioLoad(request, url) {
     const size = Number(match?.[3]);
     const etag = response.headers.get('ETag');
     if (response.status !== 206 || !match || size <= 0 || size > AUDIO_FILE_LIMIT || !audioRetain(size) || etag !== expectedETag) {
-      await response.body?.cancel(); resolve({ response: await fetch(request) }); return;
+      await response.body?.cancel();
+      if (size > AUDIO_FILE_LIMIT) { audioMarkBypass(url); audioMarkPrefetchDone(url); }
+      resolve({ response: await fetch(request) }); return;
     }
     audioMarkVerified(url, etag, size, response.headers);
     const rate = Number(response.headers.get('X-Lilt-Bitrate')) / 8 || (quality === 'compact' ? 12 * 1024 : quality === 'standard' ? 24 * 1024 : 140 * 1024);
@@ -622,6 +651,8 @@ self.addEventListener('message', event => {
   }
   if (data?.type === 'lilt-audio-reset') {
     const resetUrl = audioURL(data.url);
+    audioBypass.delete(resetUrl);
+    audioConstructed.delete(resetUrl);
     audioPrefetchDone.delete(resetUrl);
     audioPrefetchBackoff.delete(resetUrl);
     const entry = audioEntries.get(resetUrl);
@@ -650,9 +681,21 @@ self.addEventListener('message', event => {
 self.addEventListener('fetch', event => {
   const url = event.request.method === 'GET' && audioURL(event.request.url);
   if (url) {
+    if (audioBypass.has(url) && !audioConstructed.has(url)) return;
     // Chrome rejects mixing native response URLs with constructed range responses.
-    event.respondWith(audioFetch(event, url).then(response => response.url
-      ? new Response(response.body, { status: response.status, statusText: response.statusText, headers: response.headers }) : response));
+    // Keep bypassed (>128 MiB) tracks purely native from request #1; wrap all other
+    // native fallbacks (such as paused metadata probes) so later cached ranges match.
+    event.respondWith(audioFetch(event, url).then(response => {
+      if (!response.url) {
+        if (audioConstructed.size >= 256) audioConstructed.clear();
+        audioConstructed.add(url);
+        return response;
+      }
+      if (audioBypass.has(url) && !audioConstructed.has(url)) return response;
+      if (audioConstructed.size >= 256) audioConstructed.clear();
+      audioConstructed.add(url);
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }));
     return;
   }
   const path = new URL(event.request.url).pathname;

@@ -17,6 +17,8 @@ type Lease = { tabId: string; updatedAt: number; playing: boolean };
 type NetInfo = { saveData?: boolean; effectiveType?: string; downlink?: number; addEventListener?: (type: string, fn: () => void) => void; removeEventListener?: (type: string, fn: () => void) => void };
 const PREFETCH_START = 15;
 const PREFETCH_STOP = 8;
+const SW_BUFFER_SIZE_LIMIT = 128 * 1024 * 1024;
+const SW_WAN_DURATION_LIMIT = 20 * 60;
 const QUALITY_STORAGE_KEY = 'lilt.quality';
 const QUALITY_LABELS: Record<Quality, string> = { compact: '流畅', standard: '标准', original: '原件' };
 
@@ -48,6 +50,19 @@ function estimatedByteRate(track: Track | undefined, quality: Quality): number {
   if (quality === 'compact') return 12 * 1024;
   if (quality === 'standard') return 24 * 1024;
   return track && track.duration > 0 ? track.size / track.duration : 140 * 1024;
+}
+function estimatedStreamSize(track: Track | undefined, quality: Quality): number {
+  if (!track) return 0;
+  if (quality === 'original') return track.size;
+  if (track.duration > 0) return Math.ceil(estimatedByteRate(track, quality) * track.duration);
+  return track.size;
+}
+function shouldBufferStream(track: Track | undefined, quality: Quality): boolean {
+  if (!track?.audioVersion) return false;
+  const size = estimatedStreamSize(track, quality);
+  if (size <= 0 || size > SW_BUFFER_SIZE_LIMIT) return false;
+  if (!isLANHost() && track.duration > SW_WAN_DURATION_LIMIT) return false;
+  return true;
 }
 
 function shuffledIds(ids: string[]): string[] {
@@ -172,7 +187,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
     else if (complete || ahead >= PREFETCH_START) prefetching.current = true;
     setLyricsNextId(prefetching.current ? nextTrack?.id || '' : '');
     const nextQuality = effectiveQualityFor(nextTrack);
-    const nextUrl = prefetching.current && nextTrack?.audioVersion && (nextQuality !== 'original' || nextTrack.size <= 128 * 1024 * 1024)
+    const nextUrl = prefetching.current && nextTrack && shouldBufferStream(nextTrack, nextQuality)
       ? streamURL(nextTrack, true, nextQuality) : '';
     const seeking = audio.seeking || audio.readyState < 3;
     const lowAhead = !complete && ahead < PREFETCH_STOP;
@@ -509,7 +524,7 @@ export function usePlayer(tracks: Track[], notify: (text: string) => void) {
   function playbackURL(target: Track, quality = effectiveQualityFor(target)): string {
     const local = auditionAudio.current;
     return auditionRef.current?.id === target.id && local?.trackId === target.id && local.version === target.audioVersion
-      ? local.url : streamURL(target, !!navigator.serviceWorker?.controller, quality);
+      ? local.url : streamURL(target, !!navigator.serviceWorker?.controller && shouldBufferStream(target, quality), quality);
   }
   function setAuditionSource(target: Track, url?: string): void {
     if (url) { auditionAudio.current = { trackId: target.id, version: target.audioVersion, url }; return; }

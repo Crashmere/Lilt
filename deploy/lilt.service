@@ -8,13 +8,13 @@ WorkingDirectory=/opt/lilt
 ExecStart=/opt/lilt/bin/lilt serve --addr 127.0.0.1:18089 --data /opt/lilt/data --prefix /lilt/
 EnvironmentFile=/opt/lilt/config/lilt.env
 Environment=TZ=Asia/Shanghai
-Environment=GOMEMLIMIT=384MiB
+Environment=GOMEMLIMIT=512MiB
 Environment=OMP_NUM_THREADS=1
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
 Nice=5
-MemoryMax=512M
+MemoryMax=2G
 TasksMax=128
 
 [Install]
